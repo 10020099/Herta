@@ -11,18 +11,22 @@
  * and hands them the live voice state it owns through `VoiceSettingsState`
  * (getters and setters over the service's own variables, so the flags the
  * synthesizer reads at every stream's start stay the service's).
+ *
+ * The rows that only store a value answer one keyed pair since 2026-11-23
+ * (owner, from the review of 2026-11-10): `settings:get` / `settings:set`
+ * over `settingRows`, a table keyed like `SETTING_KEYS`, where each row had
+ * a channel pair, a preload line, a bridge pair and a demo stub of its own.
+ * The keys, the voice engine and the model download keep their channels.
  */
-
 import { lstatSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { ProviderType, SessionHost } from "@herta/app-server";
+import type { SessionHost } from "@herta/app-server";
 import {
   isProjectRuleFileName,
   listProjectRuleFiles,
   loadGlobalMcpConfig,
   loadMcpConfig,
   MAX_PROJECT_RULE_FILE_CHARS,
-  type McpConfig,
   writeGlobalMcpConfig,
   writeMcpConfig,
 } from "@herta/app-server";
@@ -36,7 +40,9 @@ import type {
   InteractionLanguageChoice,
   MiniMaxRefusalState,
   RealtimeVoiceState,
+  SettingReads,
 } from "../renderer/ipc/bridge-types.js";
+import { isSettingKey, type SettingKey } from "../shared/setting-keys.js";
 import type { VoiceEngine } from "./app-global-settings.js";
 import {
   composerPredictionsEnabled,
@@ -63,7 +69,6 @@ import {
   readAppSettings,
   readAppSettingsSync,
   updateAppSettings,
-  writeAppSettings,
 } from "./app-settings.js";
 import {
   clearDeepSeekKey,
@@ -95,6 +100,13 @@ import { TTS_ARCHIVE_BYTES, TTS_BUNDLE_BYTES } from "./tts/tts-release.js";
 import type { VoiceModelService } from "./tts/voice-model.js";
 
 export interface SettingsHooks {
+  /** Settles once main has recovered the PATH a terminal would have (the
+   *  login shell's on macOS / Linux, the registry's on Windows). The window
+   *  no longer waits for it (review 2026-11-10: up to 3 s on macOS/Linux);
+   *  whatever reads PATH waits here instead: the session bootstrap, before
+   *  any shell or probe is started, and the bash check below. Absent in
+   *  tests: nothing to wait for. */
+  readonly pathReady?: Promise<unknown>;
   /** Fired after Settings → Language persists a new locale. Lets main-side
    *  surfaces that render OUTSIDE the renderer (the tray hover tooltip —
    *  drawn by the OS, so no React re-render reaches it) re-resolve their
@@ -165,16 +177,15 @@ export function attentionSettingsOf(s: GlobalSettings): AttentionSettings {
   };
 }
 
-type ProviderConfigOptions = Omit<ProviderConfig, "type" | "apiKey">;
+type ForkProviderOptions = Omit<ProviderConfig, "type" | "apiKey">;
 
-const PROVIDER_CONFIG_STRING_LIMITS = {
+const FORK_PROVIDER_LIMITS = {
   baseUrl: 2_048,
   actorModel: 512,
   backendModel: 512,
   routerModel: 512,
 } as const;
 
-/** Reject control characters in model ids and API endpoints crossing IPC. */
 function hasControlCharacters(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
@@ -183,518 +194,389 @@ function hasControlCharacters(value: string): boolean {
   return false;
 }
 
-/** Runtime validation for values crossing the preload IPC boundary. */
-function parseProviderConfigOptions(
-  value: unknown,
-): ProviderConfigOptions | null {
+function parseForkProviderOptions(value: unknown): ForkProviderOptions | null {
   if (value === undefined) return {};
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
     return null;
-  }
   const source = value as Record<string, unknown>;
   const allowed = new Set([
-    ...Object.keys(PROVIDER_CONFIG_STRING_LIMITS),
+    ...Object.keys(FORK_PROVIDER_LIMITS),
     "thinking",
     "anthropicOutputEffort",
   ]);
   if (Object.keys(source).some((key) => !allowed.has(key))) return null;
-
-  const out: ProviderConfigOptions = {};
-  for (const [field, limit] of Object.entries(PROVIDER_CONFIG_STRING_LIMITS)) {
-    const candidate = source[field];
-    if (candidate === undefined) continue;
+  const result: ForkProviderOptions = {};
+  for (const [field, limit] of Object.entries(FORK_PROVIDER_LIMITS)) {
+    const raw = source[field];
+    if (raw === undefined) continue;
     if (
-      typeof candidate !== "string" ||
-      candidate.length > limit ||
-      hasControlCharacters(candidate)
-    ) {
+      typeof raw !== "string" ||
+      raw.length > limit ||
+      hasControlCharacters(raw)
+    )
       return null;
-    }
-    const normalized = candidate.trim();
-    if (field === "baseUrl" && normalized.length > 0) {
+    const normalized = raw.trim();
+    if (field === "baseUrl" && normalized !== "") {
       try {
         const url = new URL(normalized);
         if (
           (url.protocol !== "http:" && url.protocol !== "https:") ||
-          url.username.length > 0 ||
-          url.password.length > 0
-        ) {
+          url.username ||
+          url.password
+        )
           return null;
-        }
       } catch {
         return null;
       }
     }
-    Object.assign(out, { [field]: normalized });
+    Object.assign(result, { [field]: normalized });
   }
   for (const field of ["thinking", "anthropicOutputEffort"] as const) {
-    const candidate = source[field];
-    if (candidate === undefined) continue;
-    if (!isThinkingEffort(candidate)) return null;
-    Object.assign(out, { [field]: candidate });
+    const raw = source[field];
+    if (raw === undefined) continue;
+    if (!isThinkingEffort(raw)) return null;
+    Object.assign(result, { [field]: raw });
   }
-  return out;
-}
-
-function requireProviderType(value: unknown): ProviderType {
-  if (!isProviderType(value)) throw new TypeError("Unsupported provider type");
-  return value;
+  return result;
 }
 
 function ensureProjectRulesDirectory(workspaceRoot: string): string {
-  const rulesDir = join(workspaceRoot, ".herta");
-  mkdirSync(rulesDir, { recursive: true });
-  const stat = lstatSync(rulesDir);
+  const path = join(workspaceRoot, ".herta");
+  mkdirSync(path, { recursive: true });
+  const stat = lstatSync(path);
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new Error("Project rules directory must be a real directory");
   }
-  return rulesDir;
+  return path;
+}
+
+/** One Settings row in main: how its value is read, and how a value the
+ *  renderer sent is checked and persisted. `set` takes the value unchecked:
+ *  each row validates its own, as each channel's handler did. */
+interface SettingRow<K extends SettingKey> {
+  readonly get: () => Promise<SettingReads[K]>;
+  readonly set: (value: unknown) => Promise<void>;
+}
+
+type SettingRows = { readonly [K in SettingKey]: SettingRow<K> };
+
+/** The table behind `settings:get` / `settings:set` (owner 2026-11-23),
+ *  keyed like `SETTING_KEYS`: the mapped type makes a key without a row a
+ *  build error. Exported for the tests. */
+export function settingRows(deps: SettingsIpcDeps): SettingRows {
+  const { hooks, voice, workspaceRoot } = deps;
+  const userData = (): string => app.getPath("userData");
+  return {
+    // Settings → Dream. Restart-to-apply: read/write the persisted flag; the
+    // running app-server is untouched (it reads config.dream at next
+    // bootstrap). The answer carries what the running app has too
+    // (`running`): the pane's "restart to apply" note compares against it,
+    // not against the file it read on mount — a pane reopened after a change
+    // showed ON with no note while the running app still had the old value
+    // (dream review 2026-09-22, finding 20).
+    dream: {
+      get: async () => {
+        const s = await readAppSettings(workspaceRoot());
+        const running = deps.dreamRunning?.();
+        return {
+          enabled: dreamEnabled(s),
+          ...(running !== undefined ? { running } : {}),
+        };
+      },
+      set: async (value) => {
+        const cfg = value as { enabled: boolean };
+        await updateAppSettings(workspaceRoot(), (s) => ({
+          ...s,
+          dream: { ...s.dream, enabled: cfg.enabled },
+        }));
+      },
+    },
+    // Settings → Coprocessor: backend reasoning effort. It applies from
+    // 板砖's next dispatch (ADR 0081).
+    backend: {
+      get: async () => {
+        const s = await readAppSettings(workspaceRoot());
+        const v = s.backend?.thinking;
+        // `findBash` reads PATH: on Windows it finds bash beside the git
+        // there.
+        await hooks.pathReady;
+        return {
+          thinking: isBackendThinking(v) ? v : "high",
+          // Whether 板砖 can run here at all (ADR 0086): it needs a bash,
+          // and the pane says so when there is none.
+          bashFound: findBash() !== null,
+        };
+      },
+      set: async (value) => {
+        const cfg = value as { thinking?: unknown } | null | undefined;
+        // Validate like theme/locale: an off-enum value would fail the
+        // read-side shape check downstream — refuse it instead of
+        // persisting.
+        const thinking = isBackendThinking(cfg?.thinking)
+          ? cfg.thinking
+          : undefined;
+        if (thinking === undefined) return;
+        const next = await updateAppSettings(
+          workspaceRoot(),
+          (s): AppSettings => ({
+            ...s,
+            backend: { ...s.backend, thinking },
+          }),
+        );
+        deps.host()?.setModels({ thinking: effectiveModels(next).thinking });
+      },
+    },
+    // Settings → DeepSeek → 模型: per-stage model (2026-08-17). An env
+    // override, if set, still wins at the next bootstrap — it is the dev/lab
+    // knob.
+    model: {
+      get: async () => {
+        const s = await readAppSettings(workspaceRoot());
+        return {
+          actor: normalizeModelChoice(s.models?.actor) ?? "deepseek-v4-pro",
+          // Default `deepseek-flash` (the vision-capable flash, ADR 0048
+          // §5a/§5b) — must match buildConfig's, or the pane shows a model
+          // the next boot will not use. A legacy name in the file reads as
+          // its successor here too, so the pane shows what the boot will
+          // run.
+          backend: normalizeModelChoice(s.models?.backend) ?? "deepseek-flash",
+        };
+      },
+      set: async (value) => {
+        const cfg = value as
+          | { actor?: unknown; backend?: unknown }
+          | null
+          | undefined;
+        if (!isModelChoice(cfg?.actor) || !isModelChoice(cfg?.backend)) return;
+        const { actor, backend } = cfg;
+        const next = await updateAppSettings(
+          workspaceRoot(),
+          (s): AppSettings => ({
+            ...s,
+            models: { ...s.models, actor, backend },
+          }),
+        );
+        // Live (ADR 0081): Herta's next turn and 板砖's next dispatch use
+        // them. An env override still wins, as at a fresh start.
+        const live = effectiveModels(next);
+        deps.host()?.setModels({
+          actorModel: live.actorModel,
+          backendModel: live.backendModel,
+        });
+      },
+    },
+    // Settings → Language. App-global (per-user) preference; the renderer
+    // applies it live, so this is just persistence. The read resolves a
+    // stored choice, else maps the OS locale.
+    locale: {
+      get: async () => {
+        const s = await readGlobalSettings(userData());
+        return resolveInitialLocale(s, osLocale(process.platform, app));
+      },
+      set: async (value) => {
+        // Validate like theme: an off-enum value would fail the read-side
+        // shape check and silently reset EVERY preference to default.
+        if (value !== "zh" && value !== "en") return;
+        const locale: Locale = value;
+        await updateGlobalSettings(userData(), (s) => ({ ...s, locale }));
+        // AFTER the write settles: the hook re-reads the persisted settings,
+        // so firing early would re-render the tray tooltip from the OLD
+        // file.
+        hooks.onLocaleChanged?.();
+      },
+    },
+    // Settings → Language: interaction language (slice 4). Reads the STORED
+    // choice ("follow" when absent = follow the UI locale); "follow" DELETES
+    // the stored field. Applies to NEW sessions (per-session static prefix +
+    // prompt cache) — session activation resolves it fresh.
+    interactionLanguage: {
+      get: async () => {
+        const s = await readGlobalSettings(userData());
+        return s.interactionLanguage ?? "follow";
+      },
+      set: async (value) => {
+        // Validate like theme: an off-enum value would fail the read-side
+        // shape check and silently reset EVERY preference to default.
+        if (value !== "zh" && value !== "en" && value !== "follow") return;
+        const choice: InteractionLanguageChoice = value;
+        await updateGlobalSettings(userData(), (s) => {
+          if (choice === "follow") {
+            const { interactionLanguage: _drop, ...rest } = s;
+            return rest;
+          }
+          return { ...s, interactionLanguage: choice };
+        });
+      },
+    },
+    // Settings → Window. Close-to-tray is app-global (per-user) and applies
+    // LIVE: the hook updates main's cached close-handler flag immediately.
+    closeToTray: {
+      get: async () => {
+        const s = await readGlobalSettings(userData());
+        return s.closeToTray ?? defaultCloseToTray(process.platform);
+      },
+      set: async (value) => {
+        const enabled = value === true;
+        await updateGlobalSettings(userData(), (s) => ({
+          ...s,
+          closeToTray: enabled,
+        }));
+        hooks.onCloseToTrayChanged?.(enabled);
+      },
+    },
+    // Settings → Window: attention (ADR 0072 §1). Both default on; a write
+    // carries either or both, and anything but a boolean is ignored.
+    attention: {
+      get: async () =>
+        attentionSettingsOf(await readGlobalSettings(userData())),
+      set: async (value) => {
+        const prefs = value as
+          | { notifications?: unknown; keepAwake?: unknown }
+          | null
+          | undefined;
+        const notifications =
+          typeof prefs?.notifications === "boolean"
+            ? prefs.notifications
+            : undefined;
+        const keepAwake =
+          typeof prefs?.keepAwake === "boolean" ? prefs.keepAwake : undefined;
+        if (notifications === undefined && keepAwake === undefined) return;
+        const dir = userData();
+        await updateGlobalSettings(dir, (s) => ({
+          ...s,
+          ...(notifications !== undefined ? { notifications } : {}),
+          ...(keepAwake !== undefined ? { keepAwake } : {}),
+        }));
+        hooks.onAttentionChanged?.(
+          attentionSettingsOf(await readGlobalSettings(dir)),
+        );
+      },
+    },
+    // Settings → Update: automatic checks/downloads. App-global and applied
+    // LIVE via the hook (the update service cancels or restarts its cycle).
+    autoUpdate: {
+      get: async () => {
+        const s = await readGlobalSettings(userData());
+        return s.autoUpdate ?? true;
+      },
+      set: async (value) => {
+        const enabled = value === true;
+        await updateGlobalSettings(userData(), (s) => ({
+          ...s,
+          autoUpdate: enabled,
+        }));
+        hooks.onAutoUpdateChanged?.(enabled);
+      },
+    },
+    // Settings → Appearance (night-mode slice 2). The renderer's theme
+    // controller applies it live; main just persists (validated on read).
+    // Default "system" (user 2026-07-14): a first launch follows the OS
+    // appearance; light/dark stay explicit overrides.
+    theme: {
+      get: async () => {
+        const s = await readGlobalSettings(userData());
+        return s.theme ?? "system";
+      },
+      set: async (value) => {
+        if (value !== "light" && value !== "dark" && value !== "system") {
+          return;
+        }
+        const theme: ThemePref = value;
+        await updateGlobalSettings(userData(), (s) => ({ ...s, theme }));
+        hooks.onThemeChanged?.(theme);
+      },
+    },
+    // Settings → 差分协处理器 → PDF picture transcription (2026-10-01). Per
+    // user and LIVE: persisted here, mirrored to the running host, which
+    // every session reads at its next attach. Anything but a boolean is
+    // ignored.
+    pdfPictureTranscripts: {
+      get: async () =>
+        pdfPictureTranscriptsEnabled(await readGlobalSettings(userData())),
+      set: async (value) => {
+        if (typeof value !== "boolean") return;
+        await updateGlobalSettings(userData(), (s) => ({
+          ...s,
+          pdfPictureTranscripts: value,
+        }));
+        deps.host()?.setPdfPictureTranscription(value);
+      },
+    },
+    // Settings → 窗口 → composer predictions (2026-10-10). Per user and LIVE:
+    // persisted here, mirrored to the running host, which reads it at every
+    // finished turn. Anything but a boolean is ignored.
+    composerPredictions: {
+      get: async () =>
+        composerPredictionsEnabled(await readGlobalSettings(userData())),
+      set: async (value) => {
+        if (typeof value !== "boolean") return;
+        await updateGlobalSettings(userData(), (s) => ({
+          ...s,
+          composerPredictions: value,
+        }));
+        deps.host()?.setComposerPredictions(value);
+      },
+    },
+    // Settings → Voice: Herta's real-time synthesized voice (ADR 0042).
+    // App-global and applied LIVE — the synthesizer reads the cached flag at
+    // every speech stream's start. The read reports the ASSET facts
+    // alongside the toggle so the row can explain a silent install rather
+    // than claim the voice is on when nothing can speak.
+    realtimeVoice: {
+      get: async (): Promise<RealtimeVoiceState> => {
+        const s = await readGlobalSettings(userData());
+        const enabled = s.realtimeVoice ?? true;
+        voice.realtimeEnabled = enabled;
+        const st = voice.synthesizer?.status();
+        return {
+          enabled,
+          bundle: st?.bundle ?? false,
+          runtime: st?.runtime ?? false,
+          failed: st?.failed ?? false,
+          model: (await voice.voiceModel?.state()) ?? {
+            phase: "absent",
+            receivedBytes: 0,
+            totalBytes: TTS_ARCHIVE_BYTES,
+            unpackedBytes: TTS_BUNDLE_BYTES,
+          },
+          engine: voice.engine,
+          minimax: {
+            key: getMiniMaxKeyStatus(),
+            planKey: getMiniMaxPlanKeyStatus(),
+            voice: voice.minimaxVoice?.state() ?? { phase: "absent" },
+            refusal: voice.minimaxRefusal(),
+          },
+        };
+      },
+      set: async (value) => {
+        const next = value === true;
+        voice.realtimeEnabled = next;
+        // Off mid-reply: the renderer fades what is on air; this ends what
+        // is still being made, so the rest of the reply types unvoiced
+        // instead of resuming one sentence later (ADR 0042 §7c).
+        if (!next) voice.stopSpeech();
+        await updateGlobalSettings(userData(), (s) => ({
+          ...s,
+          realtimeVoice: next,
+        }));
+      },
+    },
+  };
 }
 
 export function registerSettingsHandlers(deps: SettingsIpcDeps): void {
-  const { handle, hooks, voice, workspaceRoot } = deps;
-  // Settings → Dream. Restart-to-apply: read/write the persisted flag; the
-  // running app-server is untouched (it reads config.dream at next bootstrap).
-  // The answer carries what the running app has too (`running`): the pane's
-  // "restart to apply" note compares against it, not against the file it
-  // read on mount — a pane reopened after a change showed ON with no note
-  // while the running app still had the old value (dream review 2026-09-22,
-  // finding 20).
-  handle(CMD.getDreamConfig, async () => {
-    const s = await readAppSettings(workspaceRoot());
-    const running = deps.dreamRunning?.();
-    return {
-      enabled: dreamEnabled(s),
-      ...(running !== undefined ? { running } : {}),
-    };
+  const { handle, voice } = deps;
+  const rows = settingRows(deps);
+  // Every Settings row's value through one keyed pair (owner 2026-11-23).
+  // A key that is not a setting is refused, as a channel nobody registered
+  // was.
+  handle(CMD.getSetting, async (_e, key: unknown) => {
+    if (!isSettingKey(key)) throw new Error(`not a setting: ${String(key)}`);
+    return rows[key].get();
   });
-  handle(CMD.setDreamConfig, async (_e, cfg: { enabled: boolean }) => {
-    await updateAppSettings(workspaceRoot(), (s) => ({
-      ...s,
-      dream: { ...s.dream, enabled: cfg.enabled },
-    }));
-  });
-  // Settings → Coprocessor: backend reasoning effort. Restart-to-apply, same
-  // contract as Dream above — buildConfig reads it at the next bootstrap.
-  handle(CMD.getBackendConfig, async () => {
-    const s = await readAppSettings(workspaceRoot());
-    const v = s.backend?.thinking;
-    return {
-      thinking: isBackendThinking(v) ? v : "high",
-      // Whether 板砖 can run here at all (ADR 0086): it needs a bash, and
-      // the pane says so when there is none.
-      bashFound: findBash() !== null,
-    };
-  });
-  handle(CMD.setBackendConfig, async (_e, cfg: { thinking?: unknown }) => {
-    // Validate like setTheme/setLocale: an off-enum value would fail the
-    // read-side shape check downstream — refuse it instead of persisting.
-    const thinking = isBackendThinking(cfg?.thinking)
-      ? cfg.thinking
-      : undefined;
-    if (thinking === undefined) return;
-    const next = await updateAppSettings(
-      workspaceRoot(),
-      (s): AppSettings => ({
-        ...s,
-        backend: { ...s.backend, thinking },
-      }),
-    );
-    // The effort applies from 板砖's next dispatch (ADR 0081).
-    deps.host()?.setModels({ thinking: effectiveModels(next).thinking });
-  });
-  // Settings → DeepSeek → 模型: per-stage model (2026-08-17). Same
-  // restart-to-apply contract; buildConfig reads it at the next bootstrap
-  // (an env override, if set, still wins there — it is the dev/lab knob).
-  handle(CMD.getModelConfig, async () => {
-    const s = await readAppSettings(workspaceRoot());
-    return {
-      actor: normalizeModelChoice(s.models?.actor) ?? "deepseek-v4-pro",
-      // Default `deepseek-flash` (the vision-capable flash, ADR 0048
-      // §5a/§5b) — must match buildConfig's, or the pane shows a model
-      // the next boot will not use. A legacy name in the file reads as
-      // its successor here too, so the pane shows what the boot will run.
-      backend: normalizeModelChoice(s.models?.backend) ?? "deepseek-flash",
-    };
-  });
-  handle(
-    CMD.setModelConfig,
-    async (_e, cfg: { actor?: unknown; backend?: unknown }) => {
-      if (!isModelChoice(cfg?.actor) || !isModelChoice(cfg?.backend)) return;
-      const { actor, backend } = cfg;
-      const next = await updateAppSettings(
-        workspaceRoot(),
-        (s): AppSettings => ({
-          ...s,
-          models: { ...s.models, actor, backend },
-        }),
-      );
-      // Live (ADR 0081): Herta's next turn and 板砖's next dispatch use them.
-      // An env override still wins, as at a fresh start.
-      const live = effectiveModels(next);
-      deps.host()?.setModels({
-        actorModel: live.actorModel,
-        backendModel: live.backendModel,
-      });
-    },
-  );
-  // Settings → Context: the automatic recap threshold. Restart-to-apply, same
-  // contract as the rows above — a session's recap runtime is immutable once
-  // constructed, while subsequent sessions read the saved level.
-  handle(CMD.getContextCompactionConfig, async () => {
-    const s = await readAppSettings(workspaceRoot());
-    return {
-      level: isCompactionLevel(s.compaction?.level)
-        ? s.compaction.level
-        : "standard",
-    };
-  });
-  handle(
-    CMD.setContextCompactionConfig,
-    async (_e, cfg: { level?: unknown }) => {
-      if (!isCompactionLevel(cfg?.level)) return;
-      const ws = workspaceRoot();
-      const s = await readAppSettings(ws);
-      await writeAppSettings(ws, {
-        ...s,
-        compaction: { ...s.compaction, level: cfg.level },
-      });
-    },
-  );
-  // Settings → MCP: project scope follows the active session's effective
-  // workspace; global scope is the visible `~/.herta/mcp.json` layer.
-  const mcpWorkspace = (): string =>
-    deps.host()?.activeSession?.backendWorkspace ?? workspaceRoot();
-  const parseMcpScope = (value: unknown): "global" | "project" => {
-    if (value === undefined || value === "project") return "project";
-    if (value === "global") return "global";
-    throw new TypeError("Unsupported MCP configuration scope");
-  };
-  handle(
-    CMD.getMcpConfig,
-    async (_e, rawScope?: unknown): Promise<McpConfig> => {
-      const scope = parseMcpScope(rawScope);
-      return scope === "global"
-        ? loadGlobalMcpConfig()
-        : loadMcpConfig(mcpWorkspace());
-    },
-  );
-  handle(CMD.setMcpConfig, async (_e, config: unknown, rawScope?: unknown) => {
-    const scope = parseMcpScope(rawScope);
-    if (scope === "global") await writeGlobalMcpConfig(config);
-    else await writeMcpConfig(mcpWorkspace(), config);
-  });
-  // The connection attempt belongs to SessionImpl.create(), because it owns
-  // MCP client lifetimes. The settings surface reads its current session's
-  // immutable outcomes; no session (or a newly saved, not-yet-started server)
-  // yields an empty map and therefore a neutral `unknown` indicator.
-  handle(
-    CMD.getMcpConnectionStatus,
-    () => deps.host()?.activeSession?.getMcpConnectionStatus?.() ?? {},
-  );
-  // Settings → Project rules. Unlike app-wide settings, these follow the
-  // active session's EFFECTIVE workspace, exactly like the runtime getters
-  // which inject them into Herta and Brick on each new request.
-  const projectRulesWorkspace = (): string =>
-    deps.host()?.activeSession?.backendWorkspace ?? workspaceRoot();
-  handle(CMD.listProjectRules, async () =>
-    listProjectRuleFiles(projectRulesWorkspace()),
-  );
-  handle(CMD.saveProjectRule, async (_e, name: unknown, content: unknown) => {
-    if (typeof name !== "string" || !isProjectRuleFileName(name)) {
-      return { ok: false, message: "invalid rule filename" };
-    }
-    if (typeof content !== "string") {
-      return { ok: false, message: "rule content must be text" };
-    }
-    if (content.length > MAX_PROJECT_RULE_FILE_CHARS) {
-      return {
-        ok: false,
-        message: `rule files are limited to ${MAX_PROJECT_RULE_FILE_CHARS} characters`,
-      };
-    }
-    try {
-      const rulesDir = ensureProjectRulesDirectory(projectRulesWorkspace());
-      writeFileAtomicSync(join(rulesDir, name), content);
-      return { ok: true };
-    } catch {
-      return { ok: false, message: "could not save project rule" };
-    }
-  });
-  handle(CMD.deleteProjectRule, async (_e, name: unknown) => {
-    if (typeof name !== "string" || !isProjectRuleFileName(name)) {
-      return { ok: false, message: "invalid rule filename" };
-    }
-    try {
-      const rulesDir = ensureProjectRulesDirectory(projectRulesWorkspace());
-      rmSync(join(rulesDir, name), { force: true });
-      return { ok: true };
-    } catch {
-      return { ok: false, message: "could not delete project rule" };
-    }
-  });
-  // Settings → Multi-provider support. IPC values are runtime-validated even
-  // though the renderer is trusted UI: DevTools, old renderers and test/fake
-  // bridges can still send malformed payloads across this boundary.
-  handle(CMD.getActiveProvider, () => {
-    const s = readAppSettingsSync(workspaceRoot());
-    return isProviderType(s.activeProvider) ? s.activeProvider : "deepseek";
-  });
-  handle(CMD.setActiveProvider, async (_e, rawType: unknown) => {
-    const type = requireProviderType(rawType);
-    if (type !== "deepseek" && readProviderConfig(type) === null) {
-      throw new Error("Save a provider key before activating it");
-    }
-    await updateAppSettings(workspaceRoot(), (s) => ({
-      ...s,
-      activeProvider: type,
-    }));
-  });
-  handle(CMD.getProviderStatus, (_e, rawType: unknown) => {
-    return getProviderStatus(requireProviderType(rawType));
-  });
-  handle(
-    CMD.fetchProviderModels,
-    async (_e, rawType: unknown, rawBaseUrl?: unknown) => {
-      const type = requireProviderType(rawType);
-      if (rawBaseUrl !== undefined && typeof rawBaseUrl !== "string") {
-        throw new TypeError("Model discovery base URL must be text");
-      }
-      const draftBaseUrl = rawBaseUrl as string | undefined;
-      if (draftBaseUrl !== undefined && draftBaseUrl.length > 2_048) {
-        throw new TypeError("Model discovery base URL is too long");
-      }
-      const config = readProviderConfig(type);
-      if (config === null) {
-        throw new Error("Save an API key before fetching models");
-      }
-      return fetchProviderModels({
-        type,
-        apiKey: config.apiKey,
-        baseUrl: draftBaseUrl?.trim() || config.baseUrl,
-      });
-    },
-  );
-  handle(
-    CMD.setProviderKey,
-    async (_e, rawType: unknown, rawKey: unknown, rawOptions?: unknown) => {
-      const type = requireProviderType(rawType);
-      if (typeof rawKey !== "string" || rawKey.length > 4_096) {
-        throw new TypeError("Provider key must be text under 4096 characters");
-      }
-      const key = rawKey.trim();
-      if (key.length === 0)
-        throw new TypeError("Provider key must not be empty");
-      const options = parseProviderConfigOptions(rawOptions);
-      if (options === null)
-        throw new TypeError("Invalid provider configuration");
-      const { encrypted } = setProviderKey(type, key, options);
-      // The current host's key getter is the provider key slot seeded at boot;
-      // updating it is safe only when the selected provider matches. Provider
-      // changes themselves are restart-to-apply and the UI states that clearly.
-      const s = readAppSettingsSync(workspaceRoot());
-      const active = isProviderType(s.activeProvider)
-        ? s.activeProvider
-        : "deepseek";
-      if (active === type) deps.host()?.setDeepSeekKey(key);
-      return { encrypted };
-    },
-  );
-  handle(
-    CMD.updateProviderConfig,
-    async (_e, rawType: unknown, rawOptions?: unknown) => {
-      const type = requireProviderType(rawType);
-      const options = parseProviderConfigOptions(rawOptions);
-      if (options === null)
-        throw new TypeError("Invalid provider configuration");
-      updateProviderConfig(type, options);
-      return getProviderStatus(type);
-    },
-  );
-  handle(CMD.clearProviderKey, (_e, rawType: unknown) => {
-    const type = requireProviderType(rawType);
-    clearProviderKey(type);
-    const s = readAppSettingsSync(workspaceRoot());
-    if (
-      s.activeProvider === type ||
-      (!isProviderType(s.activeProvider) && type === "deepseek")
-    ) {
-      deps.host()?.setDeepSeekKey("");
-    }
-  });
-  // Settings → Language. App-global (per-user) preference; the renderer
-  // applies it live, so this is just persistence. getLocale resolves a stored
-  // choice, else maps the OS locale.
-  handle(CMD.getLocale, async () => {
-    const s = await readGlobalSettings(app.getPath("userData"));
-    return resolveInitialLocale(s, osLocale(process.platform, app));
-  });
-  handle(CMD.setLocale, async (_e, locale: Locale) => {
-    // Validate like setTheme: an off-enum value would fail the read-side
-    // shape check and silently reset EVERY preference to default.
-    if (locale !== "zh" && locale !== "en") return;
-    await updateGlobalSettings(app.getPath("userData"), (s) => ({
-      ...s,
-      locale,
-    }));
-    // AFTER the write settles: the hook re-reads the persisted settings,
-    // so firing early would re-render the tray tooltip from the OLD file.
-    hooks.onLocaleChanged?.();
-  });
-  // Settings → Language: interaction language (slice 4). Returns the STORED
-  // choice ("follow" when absent = follow the UI locale); "follow" DELETES
-  // the stored field. Applies to NEW sessions (per-session static prefix +
-  // prompt cache) — session activation resolves it fresh above.
-  handle(CMD.getInteractionLanguage, async () => {
-    const s = await readGlobalSettings(app.getPath("userData"));
-    return s.interactionLanguage ?? "follow";
-  });
-  handle(
-    CMD.setInteractionLanguage,
-    async (_e, choice: InteractionLanguageChoice) => {
-      // Validate like setTheme: an off-enum value would fail the read-side
-      // shape check and silently reset EVERY preference to default.
-      if (choice !== "zh" && choice !== "en" && choice !== "follow") return;
-      await updateGlobalSettings(app.getPath("userData"), (s) => {
-        if (choice === "follow") {
-          const { interactionLanguage: _drop, ...rest } = s;
-          return rest;
-        }
-        return { ...s, interactionLanguage: choice };
-      });
-    },
-  );
-  // Settings → Window. Close-to-tray is app-global (per-user) and applies
-  // LIVE: the hook updates main's cached close-handler flag immediately.
-  handle(CMD.getCloseToTray, async () => {
-    const s = await readGlobalSettings(app.getPath("userData"));
-    return s.closeToTray ?? defaultCloseToTray(process.platform);
-  });
-  handle(CMD.setCloseToTray, async (_e, enabled: boolean) => {
-    await updateGlobalSettings(app.getPath("userData"), (s) => ({
-      ...s,
-      closeToTray: enabled === true,
-    }));
-    hooks.onCloseToTrayChanged?.(enabled === true);
-  });
-  // Settings → Window: attention (ADR 0072 §1). Both default on; a write
-  // carries either or both, and anything but a boolean is ignored.
-  handle(CMD.getAttention, async (): Promise<AttentionSettings> => {
-    return attentionSettingsOf(
-      await readGlobalSettings(app.getPath("userData")),
-    );
-  });
-  handle(
-    CMD.setAttention,
-    async (_e, prefs: { notifications?: unknown; keepAwake?: unknown }) => {
-      const notifications =
-        typeof prefs?.notifications === "boolean"
-          ? prefs.notifications
-          : undefined;
-      const keepAwake =
-        typeof prefs?.keepAwake === "boolean" ? prefs.keepAwake : undefined;
-      if (notifications === undefined && keepAwake === undefined) return;
-      const userData = app.getPath("userData");
-      await updateGlobalSettings(userData, (s) => ({
-        ...s,
-        ...(notifications !== undefined ? { notifications } : {}),
-        ...(keepAwake !== undefined ? { keepAwake } : {}),
-      }));
-      hooks.onAttentionChanged?.(
-        attentionSettingsOf(await readGlobalSettings(userData)),
-      );
-    },
-  );
-  // Settings → Update: automatic checks/downloads. App-global and applied
-  // LIVE via the hook (the update service cancels or restarts its cycle).
-  handle(CMD.getAutoUpdate, async () => {
-    const s = await readGlobalSettings(app.getPath("userData"));
-    return s.autoUpdate ?? true;
-  });
-  handle(CMD.setAutoUpdate, async (_e, enabled: boolean) => {
-    await updateGlobalSettings(app.getPath("userData"), (s) => ({
-      ...s,
-      autoUpdate: enabled === true,
-    }));
-    hooks.onAutoUpdateChanged?.(enabled === true);
-  });
-  // Settings → Appearance (night-mode slice 2). The renderer's theme
-  // controller applies it live; main just persists (validated on read).
-  // Default "system" (user 2026-07-14): a first launch follows the OS
-  // appearance; light/dark stay explicit overrides.
-  handle(CMD.getTheme, async () => {
-    const s = await readGlobalSettings(app.getPath("userData"));
-    return s.theme ?? "system";
-  });
-  handle(CMD.setTheme, async (_e, theme: ThemePref) => {
-    if (theme !== "light" && theme !== "dark" && theme !== "system") return;
-    await updateGlobalSettings(app.getPath("userData"), (s) => ({
-      ...s,
-      theme,
-    }));
-    hooks.onThemeChanged?.(theme);
-  });
-  // Settings → 差分协处理器 → PDF picture transcription (2026-10-01). Per user
-  // and LIVE: persisted here, mirrored to the running host, which every
-  // session reads at its next attach. Anything but a boolean is ignored.
-  handle(CMD.getPdfPictureTranscripts, async () =>
-    pdfPictureTranscriptsEnabled(
-      await readGlobalSettings(app.getPath("userData")),
-    ),
-  );
-  handle(CMD.setPdfPictureTranscripts, async (_e, enabled: unknown) => {
-    if (typeof enabled !== "boolean") return;
-    await updateGlobalSettings(app.getPath("userData"), (s) => ({
-      ...s,
-      pdfPictureTranscripts: enabled,
-    }));
-    deps.host()?.setPdfPictureTranscription(enabled);
-  });
-  // Settings → 窗口 → composer predictions (2026-10-10). Per user and LIVE:
-  // persisted here, mirrored to the running host, which reads it at every
-  // finished turn. Anything but a boolean is ignored.
-  handle(CMD.getComposerPredictions, async () =>
-    composerPredictionsEnabled(
-      await readGlobalSettings(app.getPath("userData")),
-    ),
-  );
-  handle(CMD.setComposerPredictions, async (_e, enabled: unknown) => {
-    if (typeof enabled !== "boolean") return;
-    await updateGlobalSettings(app.getPath("userData"), (s) => ({
-      ...s,
-      composerPredictions: enabled,
-    }));
-    deps.host()?.setComposerPredictions(enabled);
-  });
-  // Settings → Voice: Herta's real-time synthesized voice (ADR 0042).
-  // App-global and applied LIVE — the synthesizer reads the cached flag at
-  // every speech stream's start. The read reports the ASSET facts alongside
-  // the toggle so the row can explain a silent install rather than claim
-  // the voice is on when nothing can speak.
-  handle(CMD.getRealtimeVoice, async (): Promise<RealtimeVoiceState> => {
-    const s = await readGlobalSettings(app.getPath("userData"));
-    const enabled = s.realtimeVoice ?? true;
-    voice.realtimeEnabled = enabled;
-    const st = voice.synthesizer?.status();
-    return {
-      enabled,
-      bundle: st?.bundle ?? false,
-      runtime: st?.runtime ?? false,
-      failed: st?.failed ?? false,
-      model: (await voice.voiceModel?.state()) ?? {
-        phase: "absent",
-        receivedBytes: 0,
-        totalBytes: TTS_ARCHIVE_BYTES,
-        unpackedBytes: TTS_BUNDLE_BYTES,
-      },
-      engine: voice.engine,
-      minimax: {
-        key: getMiniMaxKeyStatus(),
-        planKey: getMiniMaxPlanKeyStatus(),
-        voice: voice.minimaxVoice?.state() ?? { phase: "absent" },
-        refusal: voice.minimaxRefusal(),
-      },
-    };
+  handle(CMD.setSetting, async (_e, key: unknown, value: unknown) => {
+    if (!isSettingKey(key)) throw new Error(`not a setting: ${String(key)}`);
+    await rows[key].set(value);
   });
   // Settings → Voice → the engine and the cloud voice (ADR 0062).
   handle(CMD.setVoiceEngine, async (_e, engine: VoiceEngine) => {
@@ -802,18 +684,6 @@ export function registerSettingsHandlers(deps: SettingsIpcDeps): void {
     if (voice.minimaxVoice === null) throw new Error("cloud voice not up");
     return voice.minimaxVoice.prepare();
   });
-  handle(CMD.setRealtimeVoice, async (_e, enabled: boolean) => {
-    const next = enabled === true;
-    voice.realtimeEnabled = next;
-    // Off mid-reply: the renderer fades what is on air; this ends what is
-    // still being made, so the rest of the reply types unvoiced instead of
-    // resuming one sentence later (ADR 0042 §7c).
-    if (!next) voice.stopSpeech();
-    await updateGlobalSettings(app.getPath("userData"), (s) => ({
-      ...s,
-      realtimeVoice: next,
-    }));
-  });
   // Settings → Voice → the model row (ADR 0061). Download resolves with
   // the state the download ENDED in; progress rides EVT.voiceModel.
   handle(CMD.downloadVoiceModel, async () => {
@@ -834,6 +704,164 @@ export function registerSettingsHandlers(deps: SettingsIpcDeps): void {
   // NEXT turn uses it with no restart. Only the masked status crosses back to
   // the renderer (the raw key stays in main).
   handle(CMD.getDeepSeekKeyStatus, () => getDeepSeekKeyStatus());
+  // Fork-only typed provider/MCP/context/project-rule settings survive
+  // the upstream keyed `settings:get`/`settings:set` consolidation above.
+  const projectRulesWorkspace = (): string =>
+    deps.host()?.activeSession?.backendWorkspace ?? deps.workspaceRoot();
+  handle(CMD.getContextCompactionConfig, async () => {
+    const s = await readAppSettings(deps.workspaceRoot());
+    return {
+      level: isCompactionLevel(s.compaction?.level)
+        ? s.compaction.level
+        : "standard",
+    };
+  });
+  handle(CMD.setContextCompactionConfig, async (_e, cfg: unknown) => {
+    const value = cfg as { level?: unknown } | null;
+    const level = value?.level;
+    if (!isCompactionLevel(level)) return;
+    await updateAppSettings(deps.workspaceRoot(), (s) => ({
+      ...s,
+      compaction: { ...s.compaction, level },
+    }));
+  });
+  handle(CMD.getMcpConfig, async (_e, rawScope?: unknown) => {
+    if (
+      rawScope !== undefined &&
+      rawScope !== "project" &&
+      rawScope !== "global"
+    ) {
+      throw new TypeError("Unsupported MCP configuration scope");
+    }
+    return rawScope === "global"
+      ? loadGlobalMcpConfig()
+      : loadMcpConfig(projectRulesWorkspace());
+  });
+  handle(CMD.setMcpConfig, async (_e, config: unknown, rawScope?: unknown) => {
+    if (
+      rawScope !== undefined &&
+      rawScope !== "project" &&
+      rawScope !== "global"
+    ) {
+      throw new TypeError("Unsupported MCP configuration scope");
+    }
+    if (rawScope === "global") await writeGlobalMcpConfig(config);
+    else await writeMcpConfig(projectRulesWorkspace(), config);
+  });
+  handle(
+    CMD.getMcpConnectionStatus,
+    () => deps.host()?.activeSession?.getMcpConnectionStatus?.() ?? {},
+  );
+  handle(CMD.listProjectRules, async () =>
+    listProjectRuleFiles(projectRulesWorkspace()),
+  );
+  handle(
+    CMD.saveProjectRule,
+    async (_e, rawName: unknown, rawContent: unknown) => {
+      if (typeof rawName !== "string" || !isProjectRuleFileName(rawName))
+        return { ok: false, message: "invalid rule filename" };
+      if (
+        typeof rawContent !== "string" ||
+        rawContent.length > MAX_PROJECT_RULE_FILE_CHARS
+      )
+        return { ok: false, message: "invalid rule content" };
+      try {
+        const dir = ensureProjectRulesDirectory(projectRulesWorkspace());
+        writeFileAtomicSync(join(dir, rawName), rawContent);
+        return { ok: true };
+      } catch {
+        return { ok: false, message: "could not save project rule" };
+      }
+    },
+  );
+  handle(CMD.deleteProjectRule, async (_e, rawName: unknown) => {
+    if (typeof rawName !== "string" || !isProjectRuleFileName(rawName))
+      return { ok: false, message: "invalid rule filename" };
+    try {
+      const dir = ensureProjectRulesDirectory(projectRulesWorkspace());
+      rmSync(join(dir, rawName), { force: true });
+      return { ok: true };
+    } catch {
+      return { ok: false, message: "could not delete project rule" };
+    }
+  });
+  handle(CMD.getActiveProvider, () => {
+    const active = readAppSettingsSync(deps.workspaceRoot()).activeProvider;
+    return isProviderType(active) ? active : "deepseek";
+  });
+  handle(CMD.setActiveProvider, async (_e, rawType: unknown) => {
+    if (!isProviderType(rawType))
+      throw new TypeError("Unsupported provider type");
+    if (rawType !== "deepseek" && readProviderConfig(rawType) === null) {
+      throw new Error("Save a provider key before activating it");
+    }
+    await updateAppSettings(deps.workspaceRoot(), (s) => ({
+      ...s,
+      activeProvider: rawType,
+    }));
+  });
+  handle(CMD.getProviderStatus, (_e, rawType: unknown) => {
+    if (!isProviderType(rawType))
+      throw new TypeError("Unsupported provider type");
+    return getProviderStatus(rawType);
+  });
+  handle(
+    CMD.fetchProviderModels,
+    async (_e, rawType: unknown, rawBaseUrl?: unknown) => {
+      if (!isProviderType(rawType))
+        throw new TypeError("Unsupported provider type");
+      if (
+        rawBaseUrl !== undefined &&
+        (typeof rawBaseUrl !== "string" || rawBaseUrl.length > 2_048)
+      ) {
+        throw new TypeError("Invalid model-list URL");
+      }
+      const config = readProviderConfig(rawType);
+      if (config === null)
+        throw new Error("Save an API key before fetching models");
+      return fetchProviderModels({
+        type: rawType,
+        apiKey: config.apiKey,
+        baseUrl: (rawBaseUrl as string | undefined)?.trim() || config.baseUrl,
+      });
+    },
+  );
+  handle(
+    CMD.setProviderKey,
+    async (_e, rawType: unknown, rawKey: unknown, rawOptions?: unknown) => {
+      if (!isProviderType(rawType))
+        throw new TypeError("Unsupported provider type");
+      if (
+        typeof rawKey !== "string" ||
+        rawKey.trim().length === 0 ||
+        rawKey.length > 4_096
+      ) {
+        throw new TypeError("Invalid provider key");
+      }
+      const options = parseForkProviderOptions(rawOptions);
+      if (options === null)
+        throw new TypeError("Invalid provider configuration");
+      const saved = setProviderKey(rawType, rawKey.trim(), options);
+      return { encrypted: saved.encrypted };
+    },
+  );
+  handle(
+    CMD.updateProviderConfig,
+    async (_e, rawType: unknown, rawOptions?: unknown) => {
+      if (!isProviderType(rawType))
+        throw new TypeError("Unsupported provider type");
+      const options = parseForkProviderOptions(rawOptions);
+      if (options === null)
+        throw new TypeError("Invalid provider configuration");
+      updateProviderConfig(rawType, options);
+      return getProviderStatus(rawType);
+    },
+  );
+  handle(CMD.clearProviderKey, (_e, rawType: unknown) => {
+    if (!isProviderType(rawType))
+      throw new TypeError("Unsupported provider type");
+    clearProviderKey(rawType);
+  });
   handle(CMD.setDeepSeekKey, async (_e, key: string) => {
     const trimmed = key.trim();
     // Validate before persisting (a cheap token-free auth check). A rejected

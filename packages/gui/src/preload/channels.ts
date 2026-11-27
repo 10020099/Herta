@@ -77,6 +77,9 @@ export const CMD = {
   setComposerPredictions: "settings:setComposerPredictions",
   getRealtimeVoice: "settings:getRealtimeVoice",
   setRealtimeVoice: "settings:setRealtimeVoice",
+  // Every Settings row's value, by key (`shared/setting-keys.ts`).
+  getSetting: "settings:get",
+  setSetting: "settings:set",
   downloadVoiceModel: "voice:downloadModel",
   cancelVoiceModelDownload: "voice:cancelModelDownload",
   removeVoiceModel: "voice:removeModel",

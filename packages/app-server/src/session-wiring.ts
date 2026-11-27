@@ -101,6 +101,7 @@ import {
   digestToolFor,
   findBash,
   PersistentShell,
+  type PictureShrinker,
   primeConsoleEncoding,
   primeShellPaths,
   probeRepoState,
@@ -343,6 +344,10 @@ export interface BackendStackOpts {
    *  caller (setWorkspace / `/workspace set` mutate `.current`); every
    *  per-dispatch reader below reads it fresh. Never reassign the holder. */
   readonly wsHolder: { current: string };
+  /** Makes a large view_image picture smaller before it is sent, where the
+   *  host can decode images (the desktop, ADR 0048 amendment 2026-11-20).
+   *  Absent: pictures go as they are. */
+  readonly shrinkPicture?: PictureShrinker;
   /** Where the owner's automatic-review choices are kept
    *  (`reviewChoicesFileFor(home)`). Absent → in memory, for this stack. */
   readonly reviewChoicesFile?: string | null;
@@ -392,6 +397,12 @@ export interface BackendStackOpts {
   /** Where this session keeps its run journal (ADR 0071; see
    *  `dispatchJournalPath`). Absent (the CLI): no journal is kept. */
   readonly journalPath?: string;
+  /** The chat session's id. Each run's id starts with it, so the logs a
+   *  run's commands write (`.herta/logs/<run id>-<call>.log`) carry it and
+   *  go when the session is deleted (`removeSessionEvidence`). Each run used
+   *  a random id, and deleting a session removed none of its logs
+   *  (2026-11-16). Absent: a random id, as before. */
+  readonly sessionId?: string;
   /** Where this session keeps what 板砖's editors replace, for undo (ADR
    *  0074; see `undoStoreDir`). Absent (the CLI): nothing is kept. */
   readonly undoDir?: string;
@@ -489,6 +500,18 @@ export function hostNoteFor(
 ): { hostNote?: string } {
   if (platform === "darwin") return { hostNote: darwinBackendHostNote(lang) };
   return {};
+}
+
+/**
+ * A backend run's id: `<chat session id>-<8 hex>` when the session's id is
+ * known, so the logs its commands write (`.herta/logs/<run id>-<call>.log`)
+ * start with the session's and go when it is deleted; still one id per run.
+ * A random id otherwise, as every run had before 2026-11-16.
+ */
+export function backendRunId(sessionId: string | undefined): string {
+  return sessionId !== undefined
+    ? `${sessionId}-${randomUUID().slice(0, 8)}`
+    : randomUUID();
 }
 
 export function createBackendStack(opts: BackendStackOpts): BackendStack {
@@ -618,8 +641,16 @@ export function createBackendStack(opts: BackendStackOpts): BackendStack {
   const syncVisionTool = (): void => {
     const want = isVisionModel(backendModelNow());
     const have = backendTools.get("view_image") !== undefined;
-    if (want && !have) backendTools.register(viewImageToolFor({ bashPath }));
-    else if (!want && have) backendTools.unregister("view_image");
+    if (want && !have) {
+      backendTools.register(
+        viewImageToolFor({
+          bashPath,
+          ...(opts.shrinkPicture !== undefined
+            ? { shrink: opts.shrinkPicture }
+            : {}),
+        }),
+      );
+    } else if (!want && have) backendTools.unregister("view_image");
     // The page's act and screenshot steps follow it too: a position from a
     // screenshot, and the picture itself, only for a model that reads
     // images (ADR 0083 §6) — at the same boundary.
@@ -641,7 +672,7 @@ export function createBackendStack(opts: BackendStackOpts): BackendStack {
     }
     syncVisionTool();
     return new CodingAgentRuntime({
-      sessionId: randomUUID(),
+      sessionId: backendRunId(opts.sessionId),
       provider: backendProviderNow(),
       tools: backendTools,
       permissions,

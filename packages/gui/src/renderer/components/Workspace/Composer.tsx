@@ -1,17 +1,12 @@
 import type { TerminalRecord } from "@herta/core";
 import { pageElementWords } from "@herta/core/page-element";
-import { workspaceRelativeRepoPath } from "@herta/core/repo-path";
 import {
   type CSSProperties,
-  Fragment,
   useCallback,
   useEffect,
-  useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
-import { attachmentImageUrl } from "../../../shared/attachment-image.js";
 import { useHertaBridge } from "../../context/HertaBridgeContext.js";
 import { useSessionLang } from "../../hooks/useActiveSession.js";
 import {
@@ -20,36 +15,25 @@ import {
 } from "../../hooks/useSessionSelector.js";
 import { useT } from "../../i18n/LocaleProvider.js";
 import { aliasBrickInput } from "../../lib/banzhuan-mention.js";
-import { renderBanzhuanText } from "../../lib/banzhuan-text.js";
-import { FileTypeIcon, PickIcon } from "../../lib/file-icons.js";
 import {
   addChipAt,
-  brickComplete,
-  type ChipSpan,
-  chipAt,
   chipify,
   chipifyPicks,
   chipsAfterEdit,
   expandChips,
-  type FileChip,
   findChipSpans,
-  findMentionQuery,
   insertBrick,
   insertChip,
   insertPickChip,
   type MentionItem,
-  mentionItems,
   type PagePick,
   pickLine,
   picksIn,
-  pruneChips,
   withoutChip,
 } from "../../lib/file-mention.js";
 import {
-  chipLabel,
   composeQuotedMessage,
   joinHeld,
-  quotedMessagePreview,
   quotesBack,
 } from "../../lib/quote-format.js";
 import { recallLastUserMessage } from "../../lib/recall-last-message.js";
@@ -61,9 +45,27 @@ import { armHoverTip, hideHoverTip } from "../common/hover-tip.js";
 import { useFileViewerOpen } from "../FileViewer/file-viewer-context.js";
 import { Tooltip } from "../Tooltip/Tooltip.js";
 import { AuraVisual } from "../UtilityRail/AuraVisual.js";
+import { ChipMenu, renderWithChips } from "./ComposerChips.js";
+import { ComposerHeldCard, ComposerResumeCard } from "./ComposerHeldCards.js";
+import { ComposerMentions } from "./ComposerMentions.js";
+import { ComposerQuotes } from "./ComposerQuotes.js";
+import { ComposerStaged } from "./ComposerStaged.js";
 import { ContextIndicator } from "./ContextIndicator.js";
+import { useAttachmentIntake } from "./useAttachmentIntake.js";
+import { COMPOSER_MIN_LINES, useComposerLines } from "./useComposerLines.js";
+import { useComposerNotice } from "./useComposerNotice.js";
+import { useFileChips } from "./useFileChips.js";
+import { useMentionList } from "./useMentionList.js";
+
+// Tested through this module (Composer.test.tsx).
+export {
+  COMPOSER_MAX_LINES,
+  COMPOSER_MIN_LINES,
+  composerLinePx,
+  composerLines,
+} from "./useComposerLines.js";
+
 import { useLightbox } from "./ImageLightbox.js";
-import { endPendingAttach, startPendingAttach } from "./pending-attach.js";
 import { SendArrowIcon } from "./SendArrowIcon.js";
 import { useStagedImages } from "./useStagedImages.js";
 import { useWorkspaceRefs } from "./WorkspaceRefs.js";
@@ -107,21 +109,6 @@ function caretIsFree(form: HTMLElement | null): boolean {
   return active.closest(".approval-panel") !== null;
 }
 
-/** How long the rewind notice's slide-out runs before it unmounts. Must match
- *  the `.composer-notice.is-exiting` animation duration in reference-ux.css. */
-const NOTICE_EXIT_MS = 240;
-
-/** How long the workspace's file list is reused before `@` lists it again
- *  (ADR 0072 §2) — a file 板砖 just created shows up on the next mention. */
-const MENTION_FILES_TTL_MS = 10_000;
-
-/** Filename extension for a pasted image whose File carries no name. The
- *  MIME subtype is the only thing the clipboard tells us. */
-function pasteName(mime: string): string {
-  const sub = mime.split("/")[1] ?? "png";
-  return `image.${sub === "jpeg" ? "jpg" : sub.replace(/[^a-z0-9]/gi, "")}`;
-}
-
 /** Every element picked on the page this composer knows of (ADR 0083 §4):
  *  the ones it placed and the ones the record's messages carry, by line. */
 function knownPicksOf(
@@ -142,234 +129,6 @@ const pickLabelIn =
   (lang: "zh" | "en") =>
   (pick: PagePick): string =>
     pageElementWords(pick.element, lang);
-
-/** The lines of a draft the composer shows before it scrolls (owner
- *  2026-11-03: "can not expand height when input multiple lines content"):
- *  two at rest — the textarea's own `rows` — growing a line at a time to
- *  eight. */
-export const COMPOSER_MIN_LINES = 2;
-export const COMPOSER_MAX_LINES = 8;
-
-/** The lines the composer shows for a draft `contentPx` tall as wrapped. */
-export function composerLines(contentPx: number, linePx: number): number {
-  const lines = Math.round(contentPx / linePx);
-  return Math.min(COMPOSER_MAX_LINES, Math.max(COMPOSER_MIN_LINES, lines));
-}
-
-/**
- * The input's line — 15px type at about 1.5 — as a whole number of device
- * pixels (owner 2026-11-03: as the composer grew or shrank, every other
- * line shook). At 22.5px a line on a 1x screen starts half a pixel off the
- * one above it; while the box's edge glides, odd and even lines snap to the
- * pixel grid at different moments. A line a whole number of device pixels
- * tall keeps every line on the same fraction, so they move as one.
- */
-export function composerLinePx(dpr: number): number {
-  const d = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
-  return Math.round(22.5 * d) / d;
-}
-
-/**
- * The highlight layer's text with its chips drawn (ADR 0072 amendment
- * 2026-10-20). A chip keeps its token's glyphs — the `@` turns invisible and
- * the type icon sits over it, the name keeps its letters — so every
- * character holds the width the textarea gives it and the caret stays put.
- */
-function renderWithChips(
-  text: string,
-  spans: readonly ChipSpan[],
-  lang: "zh" | "en",
-): JSX.Element[] | ReturnType<typeof renderBanzhuanText> {
-  if (spans.length === 0) return renderBanzhuanText(text, "composer", lang);
-  const out: JSX.Element[] = [];
-  let at = 0;
-  spans.forEach((s, i) => {
-    if (s.start > at) {
-      out.push(
-        <Fragment key={`t${at}`}>
-          {renderBanzhuanText(text.slice(at, s.start), "composer", lang)}
-        </Fragment>,
-      );
-    }
-    out.push(
-      <span key={`c${s.start}`} className="composer-chip" data-chip={i}>
-        <span className="composer-chip__at">
-          @
-          {s.chip.pick !== undefined ? (
-            <PickIcon className="composer-chip__icon" />
-          ) : (
-            <FileTypeIcon
-              path={s.chip.path}
-              dir={s.chip.dir === true}
-              className="composer-chip__icon"
-            />
-          )}
-        </span>
-        {text.slice(s.start + 1, s.end)}
-      </span>,
-    );
-    at = s.end;
-  });
-  if (at < text.length) {
-    out.push(
-      <Fragment key={`t${at}`}>
-        {renderBanzhuanText(text.slice(at), "composer", lang)}
-      </Fragment>,
-    );
-  }
-  return out;
-}
-
-/** A file chip's menu (ADR 0072 amendment 2026-10-20): copy its path three
- *  ways, open it, show it in the file manager, or take it out. It opens
- *  above the chip — the composer sits at the window's bottom edge. Pressing
- *  an item keeps the caret where it was. */
-function ChipMenu(props: {
-  readonly chip: FileChip;
-  readonly left: number;
-  readonly bottom: number;
-  readonly copyOpen: boolean;
-  readonly onCopyOpen: (open: boolean) => void;
-  readonly t: ReturnType<typeof useT>;
-  readonly onCopyRelative: () => void;
-  readonly onCopyAbsolute: () => void;
-  readonly onCopyName: () => void;
-  readonly onOpenViewer?: () => void;
-  readonly onOpenDefault?: () => void;
-  readonly onReveal?: () => void;
-  readonly onRemove: () => void;
-  /** Opened from the keyboard: focus the first item (ADR 0082 §10). */
-  readonly takeFocus: boolean;
-  /** Close and give the caret back (Tab). */
-  readonly onDismiss: () => void;
-}): JSX.Element {
-  const { t } = props;
-  const rootRef = useRef<HTMLDivElement>(null);
-  const subRef = useRef<HTMLDivElement>(null);
-  const copyRef = useRef<HTMLButtonElement>(null);
-  /** → opened Copy: its first item takes the focus once it renders. */
-  const intoSub = useRef(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the first item takes the focus once, on open
-  useEffect(() => {
-    if (props.takeFocus)
-      rootRef.current
-        ?.querySelector<HTMLElement>('[role="menuitem"]')
-        ?.focus({ preventScroll: true });
-  }, []);
-  useEffect(() => {
-    if (!props.copyOpen || !intoSub.current) return;
-    intoSub.current = false;
-    subRef.current
-      ?.querySelector<HTMLElement>('[role="menuitem"]')
-      ?.focus({ preventScroll: true });
-  }, [props.copyOpen]);
-  /** The items of one menu level, in order. */
-  const levelItems = (inSub: boolean): HTMLElement[] =>
-    Array.from(
-      (inSub ? subRef.current : rootRef.current)?.querySelectorAll<HTMLElement>(
-        inSub
-          ? ':scope > [role="menuitem"]'
-          : ':scope > [role="menuitem"], :scope > .composer-chip-menu__sub-wrap > [role="menuitem"]',
-      ) ?? [],
-    );
-  const item = (label: string, onPick: () => void, extra = ""): JSX.Element => (
-    <button
-      type="button"
-      role="menuitem"
-      className={`composer-chip-menu__item${extra}`}
-      onMouseDown={(e) => e.preventDefault()}
-      onClick={onPick}
-    >
-      {label}
-    </button>
-  );
-  return (
-    <div
-      ref={rootRef}
-      className="composer-chip-menu"
-      role="menu"
-      aria-label={props.chip.name}
-      style={{ left: props.left, bottom: props.bottom }}
-      onKeyDown={(e) => {
-        const target = e.target;
-        const inSub =
-          target instanceof Node && subRef.current?.contains(target) === true;
-        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-          e.preventDefault();
-          const items = levelItems(inSub);
-          const i = items.indexOf(target as HTMLElement);
-          const n = items.length;
-          if (n === 0) return;
-          const next = e.key === "ArrowDown" ? (i + 1) % n : (i - 1 + n) % n;
-          items[next]?.focus({ preventScroll: true });
-          return;
-        }
-        if (e.key === "ArrowRight" && target === copyRef.current) {
-          e.preventDefault();
-          intoSub.current = true;
-          props.onCopyOpen(true);
-          return;
-        }
-        if (e.key === "ArrowLeft" && inSub) {
-          e.preventDefault();
-          props.onCopyOpen(false);
-          copyRef.current?.focus({ preventScroll: true });
-          return;
-        }
-        if (e.key === "Tab") {
-          e.preventDefault();
-          props.onDismiss();
-        }
-      }}
-    >
-      {props.chip.pick === undefined && (
-        <>
-          {/* biome-ignore lint/a11y/noStaticElementInteractions: hover only opens the submenu; the Copy button inside is its keyboard and click control. */}
-          <div
-            className="composer-chip-menu__sub-wrap"
-            onMouseEnter={() => props.onCopyOpen(true)}
-            onMouseLeave={() => props.onCopyOpen(false)}
-          >
-            <button
-              ref={copyRef}
-              type="button"
-              role="menuitem"
-              aria-haspopup="menu"
-              aria-expanded={props.copyOpen}
-              className="composer-chip-menu__item has-sub"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => props.onCopyOpen(!props.copyOpen)}
-            >
-              {t("composer.chip.copy")}
-              <span className="composer-chip-menu__chevron" aria-hidden="true">
-                ›
-              </span>
-            </button>
-            {props.copyOpen && (
-              <div
-                ref={subRef}
-                className="composer-chip-menu composer-chip-menu--sub"
-                role="menu"
-              >
-                {item(t("composer.chip.copyRelative"), props.onCopyRelative)}
-                {item(t("composer.chip.copyAbsolute"), props.onCopyAbsolute)}
-                {item(t("composer.chip.copyName"), props.onCopyName)}
-              </div>
-            )}
-          </div>
-          {props.onOpenViewer !== undefined &&
-            item(t("composer.chip.openViewer"), props.onOpenViewer)}
-          {props.onOpenDefault !== undefined &&
-            item(t("composer.chip.openDefault"), props.onOpenDefault)}
-          {props.onReveal !== undefined &&
-            item(t("composer.chip.reveal"), props.onReveal)}
-          <div className="composer-chip-menu__sep" aria-hidden="true" />
-        </>
-      )}
-      {item(t("composer.chip.remove"), props.onRemove, " is-danger")}
-    </div>
-  );
-}
 
 /** A message coming back into the composer (an edited or returned hold,
  *  ↑ recall, a rewind): its leading quotes become chips again, and the rest
@@ -443,11 +202,6 @@ export function Composer(): JSX.Element {
   // Chrome fires no blur for it); an unsent draft keeps its first line
   // visible and survives; the turn-end auto-refocus expands again.
   const [focusWithin, setFocusWithin] = useState(false);
-  // While the OS file picker is up it steals WINDOW focus, firing
-  // focusout/focusin churn that says nothing about the user's intent —
-  // freeze the height until the picker resolves (then the caret handoff
-  // below decides).
-  const pickerOpen = useRef(false);
   // Set around a focus() that gives the caret back WITHOUT the expansion
   // (the hold window opening, below): the textarea's onFocus skips the
   // expand while it is set, and the first keystroke expands instead.
@@ -460,52 +214,41 @@ export function Composer(): JSX.Element {
   // After a Tab insertion we must restore the caret AFTER the inserted 板砖,
   // applied post-render via this ref (React owns the controlled value).
   const pendingCaret = useRef<number | null>(null);
-  // @-file mentions (ADR 0072 §2): the `@query` the caret is in, the
-  // workspace's files (listed by main, kept briefly per session), the
-  // highlighted match, and the `@` whose list the user dismissed with Esc
-  // (it stays dismissed while the caret stays in that mention).
-  const [mention, setMention] = useState<{
-    readonly start: number;
-    readonly query: string;
-  } | null>(null);
-  const [mentionFiles, setMentionFiles] = useState<readonly string[] | null>(
-    null,
-  );
-  const [mentionIndex, setMentionIndex] = useState(0);
-  const mentionKey = useRef("");
-  const mentionDismissed = useRef(-1);
-  const mentionCache = useRef<{
-    readonly sessionId: string;
-    readonly at: number;
-  } | null>(null);
-  // File chips (ADR 0072 amendment 2026-10-20): each picked file is an
-  // `@<name>` token the highlight layer draws as a chip; the registry says
-  // which path each token stands for. Read through a ref by the handlers,
-  // which see the text a keystroke made before React does.
-  const [chips, setChips] = useState<readonly FileChip[]>([]);
-  const chipsRef = useRef(chips);
-  chipsRef.current = chips;
-  const chipSpans = useMemo(() => findChipSpans(text, chips), [text, chips]);
-  // Elements picked on the page (ADR 0083 §4), by line: a line that comes
-  // back as words — a hold, a rewind, a recall — still goes as a pick.
-  const placedPicks = useRef(new Map<string, PagePick>());
-  /** The chip menu: which chip, and where it opens (over the chip). */
-  const [chipMenu, setChipMenu] = useState<{
-    readonly span: ChipSpan;
-    readonly left: number;
-    readonly bottom: number;
-    /** Opened from the keyboard: the menu takes the focus. */
-    readonly byKey: boolean;
-  } | null>(null);
-  const [chipCopyOpen, setChipCopyOpen] = useState(false);
-  const hoverChip = useRef(-1);
-  /** The caret before the last selection change — which way a caret that
-   *  lands inside a chip is pushed out. */
-  const lastCaret = useRef(0);
+  // File chips (useFileChips.ts): each `@<name>` token drawn as a chip,
+  // the chip menu, and the elements picked on the page. Called where the
+  // chips' state was: its effect is the first of the composer's own.
+  const {
+    chips,
+    setChips,
+    chipsRef,
+    chipSpans,
+    placedPicks,
+    chipMenu,
+    setChipMenu,
+    chipCopyOpen,
+    setChipCopyOpen,
+    hoverChip,
+    lastCaret,
+    chipUnder,
+    openChipMenu,
+    removeChip,
+    copyText,
+    absolutePath,
+  } = useFileChips({ text, setText, pendingCaret, taRef, sessionStore });
+  // The @-mention list (useMentionList.ts).
+  const {
+    mention,
+    setMention,
+    mentionIndex,
+    setMentionIndex,
+    mentionDismissed,
+    updateMention,
+    mentionMatches,
+    mentionOpen,
+    mentionActive,
+    resetMentions,
+  } = useMentionList({ bridge, sessionStore, sessionId, lang, chipsRef });
   const openFile = useFileViewerOpen();
-  useEffect(() => {
-    setChips((c) => pruneChips(text, c));
-  }, [text]);
   const busy = status !== "idle";
   const suppressed = overlay?.kind === "pending-permission";
   // Composer predictions (owner 2026-10-10): the Trailblazer's likely next
@@ -603,31 +346,6 @@ export function Composer(): JSX.Element {
     sessionStore.setComposerNotice(text);
   }, [sessionStore, t]);
 
-  // A document's record block arrives only when main has read it — and, for
-  // a PDF, transcribed its pictures (2026-09-30): seconds. The read in flight
-  // shows as the files' own rows with a hairline (2026-10-01, the owner's
-  // pick; pending-attach.ts), which replaced a "reading the file" notice here.
-  // While a read is in flight a second batch is refused rather than queued,
-  // and the SEND waits: `attachFiles` is idle-only, so a turn started
-  // meanwhile makes main refuse the whole attach once it has read it,
-  // transcripts already paid for (review on #6). The refusal notices are
-  // remembered like `turnNotice`, so the answer clears its own notice and
-  // never a newer one.
-  const reading = useRef(false);
-  const [readingDoc, setReadingDoc] = useState(false);
-  const readingNotice = useRef<string | null>(null);
-  const showReadingNotice = (text: string): void => {
-    readingNotice.current = text;
-    sessionStore.setComposerNotice(text);
-  };
-  const clearReadingNotice = (): void => {
-    const shown = readingNotice.current;
-    readingNotice.current = null;
-    if (shown !== null && sessionStore.getSnapshot().composerNotice === shown) {
-      sessionStore.clearComposerNotice();
-    }
-  };
-
   // Staged pictures (ADR 0048 §4). Refusals go through the same notice lane
   // every other composer refusal uses.
   const onStageRefusal = useCallback(
@@ -650,6 +368,31 @@ export function Composer(): JSX.Element {
   );
   const images = useStagedImages(sessionId, onStageRefusal);
   const openLightbox = useLightbox();
+  // What the composer takes in (useAttachmentIntake.ts): the file picker,
+  // a drop, a pasted picture. Pictures stage; documents are read at once.
+  const {
+    pickerOpen,
+    reading,
+    readingDoc,
+    showReadingNotice,
+    dragOver,
+    onPickAttachments,
+    onPaste,
+    onDragEnter,
+    onDragOver,
+    onDragLeave,
+    onDrop,
+  } = useAttachmentIntake({
+    bridge,
+    sessionStore,
+    sessionId,
+    t,
+    images,
+    refuseForTurn,
+    busy,
+    taRef,
+    setFocusWithin,
+  });
 
   // Shared submit path for the ↑ button (form submit) and Enter-to-send.
   const doSubmit = (): void => {
@@ -884,7 +627,15 @@ export function Composer(): JSX.Element {
       // fails to take should still leave the composer ready).
       setFocusWithin(true);
     }
-  }, [busy, suppressed, bridge, sessionStore, composerRef]);
+  }, [
+    busy,
+    suppressed,
+    bridge,
+    sessionStore,
+    composerRef,
+    setChips,
+    placedPicks,
+  ]);
 
   // The hold window closing while the turn goes on (板砖 done, Herta
   // speaking) disables the textarea again — silently, like the turn start
@@ -967,10 +718,6 @@ export function Composer(): JSX.Element {
     setFocusWithin(true);
   };
 
-  // The rewind file-edit notice is animated in AND out. composerNotice (store) is
-  // the source; `noticeText` is the locally-held copy that stays mounted through
-  // the slide-out (React would otherwise unmount it instantly, skipping the exit).
-  const [noticeText, setNoticeText] = useState<string | null>(null);
   // 撤销改动 pressed (ADR 0074 §4): take the withdrawn turn's edits back and
   // say what happened in the notice's place. The withdrawn turn is out of
   // the record, so this notice is the only place a file left alone shows.
@@ -1004,9 +751,6 @@ export function Composer(): JSX.Element {
           ),
     );
   };
-  const [noticeExiting, setNoticeExiting] = useState(false);
-  const noticeShown = useRef(false);
-  const noticeTimer = useRef<number | null>(null);
 
   // The Composer stays mounted across session changes and the disconnected
   // state, so its local draft would otherwise leak into the next session (type
@@ -1019,78 +763,9 @@ export function Composer(): JSX.Element {
     setChipMenu(null);
     setHintActive(false);
     escDismissed.current = -1;
-    setMention(null);
-    setMentionFiles(null);
-    mentionCache.current = null;
-    mentionDismissed.current = -1;
+    resetMentions();
   }, [sessionId]);
 
-  // The mention list for the caret's `@query`, from the bare `@` on (owner
-  // 2026-10-08: it waited for a query past what could still be `@板砖`, so a
-  // bare `@` showed the ghost alone and the files went unnoticed). Not for
-  // the token already typed out, nor for a mention the user dismissed. The
-  // files are fetched once and kept for a few seconds, so typing does not
-  // re-list; where the bridge cannot list them, the list offers `@板砖`
-  // alone.
-  const updateMention = (value: string, caret: number | null): void => {
-    // A chip's own token is not a query: the caret at its end offers nothing.
-    const onChip =
-      caret !== null &&
-      chipAt(findChipSpans(value, chipsRef.current), caret) !== null;
-    const mq = onChip ? null : findMentionQuery(value, caret);
-    if (mq === null) mentionDismissed.current = -1;
-    if (
-      mq === null ||
-      mq.start === mentionDismissed.current ||
-      brickComplete(mq.query, lang)
-    ) {
-      mentionKey.current = "";
-      setMention(null);
-      return;
-    }
-    // The highlight resets only when the mention itself changes: React
-    // re-reports the selection on key-up, and resetting there undid every
-    // ArrowDown (live check 2026-09-29).
-    const key = `${mq.start}:${mq.query}`;
-    if (key !== mentionKey.current) {
-      mentionKey.current = key;
-      setMentionIndex(0);
-    }
-    setMention(mq);
-    if (bridge.listWorkspaceFiles === undefined || sessionId === null) return;
-    const cached = mentionCache.current;
-    if (
-      cached === null ||
-      cached.sessionId !== sessionId ||
-      Date.now() - cached.at > MENTION_FILES_TTL_MS
-    ) {
-      mentionCache.current = { sessionId, at: Date.now() };
-      const asked = sessionId;
-      void bridge.listWorkspaceFiles(asked).then(
-        (r) => {
-          if (mentionCache.current?.sessionId !== asked) return;
-          setMentionFiles(r?.files ?? []);
-        },
-        () => setMentionFiles([]),
-      );
-    }
-  };
-  // A bare `@` offers the files being worked on first: the repository's
-  // uncommitted paths, read from the store when the list is built (the
-  // composer does not re-render on every repository probe).
-  const mentionMatches = useMemo((): MentionItem[] => {
-    if (mention === null) return [];
-    const repo = sessionStore.getSnapshot().repo;
-    const changed =
-      repo === null
-        ? []
-        : repo.dirty.map((d) => workspaceRelativeRepoPath(d.path, repo.prefix));
-    return mentionItems(mention.query, lang, mentionFiles, changed);
-  }, [mention, mentionFiles, lang, sessionStore]);
-  const mentionOpen = mention !== null && mentionMatches.length > 0;
-  const mentionActive = mentionOpen
-    ? mentionMatches[mentionIndex % mentionMatches.length]
-    : undefined;
   const pickMention = (item: MentionItem): void => {
     if (mention === null) return;
     const caret = taRef.current?.selectionStart ?? text.length;
@@ -1126,69 +801,6 @@ export function Composer(): JSX.Element {
     taRef.current?.focus({ preventScroll: true });
   };
 
-  // The chip under a pointer: the highlight layer's chip boxes (it takes no
-  // pointer events itself), read at the moment of the event.
-  const chipUnder = (
-    x: number,
-    y: number,
-  ): { readonly index: number; readonly el: HTMLElement } | null => {
-    const layer = taRef.current?.previousElementSibling;
-    if (!(layer instanceof HTMLElement)) return null;
-    for (const el of layer.querySelectorAll<HTMLElement>("[data-chip]")) {
-      for (const r of el.getClientRects()) {
-        if (
-          x >= r.left - 2 &&
-          x <= r.right + 2 &&
-          y >= r.top - 1 &&
-          y <= r.bottom + 1
-        ) {
-          return { index: Number(el.dataset.chip), el };
-        }
-      }
-    }
-    return null;
-  };
-  const openChipMenu = (
-    index: number,
-    el: HTMLElement,
-    byKey = false,
-  ): void => {
-    const span = chipSpans[index];
-    const wrap = taRef.current?.parentElement;
-    if (span === undefined || wrap == null) return;
-    const w = wrap.getBoundingClientRect();
-    const r = el.getBoundingClientRect();
-    hideHoverTip();
-    setChipCopyOpen(false);
-    setChipMenu({
-      span,
-      left: Math.max(0, r.left - w.left),
-      bottom: w.bottom - r.top + 6,
-      byKey,
-    });
-  };
-  /** Take a chip's token out of the text, with the space after it. */
-  const removeChip = (span: ChipSpan): void => {
-    const end = text[span.end] === " " ? span.end + 1 : span.end;
-    pendingCaret.current = span.start;
-    setChips((c) => withoutChip(c, span.chip));
-    setText(`${text.slice(0, span.start)}${text.slice(end)}`);
-    setChipMenu(null);
-    taRef.current?.focus({ preventScroll: true });
-  };
-  const copyText = (value: string): void => {
-    void navigator.clipboard?.writeText(value).catch(() => undefined);
-    setChipMenu(null);
-    taRef.current?.focus({ preventScroll: true });
-  };
-  /** The chip's path on this machine: the session's workspace joined in its
-   *  own separator. */
-  const absolutePath = (path: string): string => {
-    const root = sessionStore.getSnapshot().backendWorkspace;
-    if (root === null) return path;
-    const sep = root.includes("\\") ? "\\" : "/";
-    return `${root.replace(/[\\/]+$/u, "")}${sep}${path.split("/").join(sep)}`;
-  };
   // The menu closes on Esc and on any press outside it.
   useEffect(() => {
     if (chipMenu === null) return;
@@ -1216,7 +828,7 @@ export function Composer(): JSX.Element {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
     };
-  }, [chipMenu]);
+  }, [chipMenu, setChipMenu]);
   // The highlighted row stays in view as the arrows move it (the list
   // scrolls now — it holds more rows than fit).
   useEffect(() => {
@@ -1225,14 +837,6 @@ export function Composer(): JSX.Element {
       .getElementById(`composer-mention-${mentionIndex}`)
       ?.scrollIntoView({ block: "nearest" });
   }, [mentionIndex, mention]);
-  // Fade the list's edges only where there is more to scroll to.
-  const fadeEdges = (el: HTMLElement | null): void => {
-    if (el === null) return;
-    el.dataset.above = el.scrollTop > 1 ? "1" : "0";
-    el.dataset.below =
-      el.scrollTop + el.clientHeight < el.scrollHeight - 1 ? "1" : "0";
-  };
-
   useEffect(() => {
     if (pendingCaret.current !== null && taRef.current) {
       taRef.current.setSelectionRange(
@@ -1318,45 +922,9 @@ export function Composer(): JSX.Element {
     sessionStore.clearRestagedImages();
   }, [restagedImages]);
 
-  // Drive the notice's enter/exit. On show: mount with the in-animation, cancel
-  // any pending unmount. On clear: play the out-animation, then unmount after it
-  // finishes. `noticeShown`/`noticeTimer` are refs so this keys only on the store
-  // value (the setters/refs are stable, so deps stay exhaustive).
-  useEffect(() => {
-    if (composerNotice !== null) {
-      if (noticeTimer.current !== null) {
-        window.clearTimeout(noticeTimer.current);
-        noticeTimer.current = null;
-      }
-      setNoticeText(composerNotice);
-      setNoticeExiting(false);
-      noticeShown.current = true;
-    } else if (noticeShown.current) {
-      setNoticeExiting(true);
-      noticeTimer.current = window.setTimeout(() => {
-        setNoticeText(null);
-        setNoticeExiting(false);
-        noticeShown.current = false;
-        noticeTimer.current = null;
-      }, NOTICE_EXIT_MS);
-    }
-  }, [composerNotice]);
-
-  // Clear the pending unmount timer if the Composer itself unmounts mid-exit.
-  useEffect(
-    () => () => {
-      if (noticeTimer.current !== null)
-        window.clearTimeout(noticeTimer.current);
-    },
-    [],
-  );
-
-  // ── Attachments (ADR 0033) ────────────────────────────────────────────────
-  // `dragDepth` counts enter/leave rather than using a boolean: dragging over a
-  // child element fires leave-then-enter, and a boolean flickers the highlight
-  // off on every internal boundary crossing.
-  const dragDepth = useRef(0);
-  const [dragOver, setDragOver] = useState(false);
+  // The notice pill, held mounted through its slide-out
+  // (useComposerNotice.ts).
+  const { noticeText, noticeExiting } = useComposerNotice(composerNotice);
 
   // A file drag over the composer also expands it — a drop target should
   // not be at its smallest exactly while the user is aiming at it. Staged
@@ -1367,123 +935,9 @@ export function Composer(): JSX.Element {
   const hasQuotes = composerQuotes.length > 0 || steerOn;
   const shrunk = !focusWithin && !dragOver && !hasStaged && !hasQuotes;
 
-  // The draft's lines, read from an unseen copy laid out at the textarea's
-  // wrap width (`.composer-measure`): the textarea's own scrollHeight never
-  // reports less than its box, so a shortened draft could not shrink it.
-  // Every height of the composer, and the textarea's, grows by the lines
-  // past two (`--composer-extra-lines`, reference-ux.css).
-  const measureRef = useRef<HTMLDivElement | null>(null);
-  const [inputLines, setInputLines] = useState(COMPOSER_MIN_LINES);
-  // The line follows the screen's pixel ratio: a window moved to another
-  // display, or a zoom, changes it (`--composer-line`).
-  const [linePx, setLinePx] = useState(() =>
-    composerLinePx(window.devicePixelRatio),
-  );
-  useEffect(() => {
-    let query: MediaQueryList | null = null;
-    const watch = (): void => {
-      setLinePx(composerLinePx(window.devicePixelRatio));
-      query?.removeEventListener("change", watch);
-      query =
-        window.matchMedia?.(`(resolution: ${window.devicePixelRatio}dppx)`) ??
-        null;
-      query?.addEventListener("change", watch);
-    };
-    watch();
-    return () => query?.removeEventListener("change", watch);
-  }, []);
-  const measureLines = useCallback(() => {
-    const el = measureRef.current;
-    if (el === null) return;
-    const line = Number.parseFloat(getComputedStyle(el).lineHeight) || linePx;
-    setInputLines(composerLines(el.offsetHeight, line));
-  }, [linePx]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `text` is the re-measure trigger (the copy re-renders with it), not an input
-  useLayoutEffect(() => {
-    measureLines();
-  }, [text, measureLines]);
-  // A narrower window wraps the same draft onto more lines.
-  useEffect(() => {
-    const el = measureRef.current;
-    if (el === null || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => measureLines());
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [measureLines]);
-
-  /**
-   * A picked or dropped batch splits by KIND (ADR 0048 §4): pictures stage in
-   * the strip and wait for the message they belong to; documents ingest
-   * immediately, as they always have — their extraction takes seconds and the
-   * early row is what tells the user the file is ready to ask about.
-   *
-   * Main decides which is which, by sniffing the bytes: the renderer holds
-   * only a path and an extension, and an extension is the user's claim, not
-   * the file's content.
-   */
-  const sendAttachments = (paths: readonly string[]): void => {
-    if (paths.length === 0 || sessionId === null) return;
-    void images.stagePaths(paths).then(({ notImages }) => {
-      if (notImages.length > 0) ingestDocuments(paths, notImages);
-    });
-  };
-
-  const ingestDocuments = (
-    paths: readonly string[],
-    notImages: readonly string[],
-  ): void => {
-    if (sessionId === null) return;
-    // Match back to the ORIGINAL paths: main answers with display names, and
-    // attachFiles needs the paths it was given.
-    const names = new Set(notImages);
-    const docs = paths.filter((p) => names.has(p.split(/[\\/]/).at(-1) ?? p));
-    if (docs.length === 0) return;
-    if (reading.current) {
-      showReadingNotice(t("composer.attach.stillReading"));
-      return;
-    }
-    reading.current = true;
-    setReadingDoc(true);
-    // The read shows as the files' own rows, with a hairline (2026-10-01,
-    // pending-attach.ts) — placed where the record blocks will land.
-    const snap = sessionStore.getSnapshot();
-    const pendingId = startPendingAttach({
-      sessionId,
-      names: docs.map((p) => p.split(/[\\/]/).at(-1) ?? p),
-      baseAbs: snap.recordStart + snap.record.length,
-    });
-    void bridge
-      .attachFiles(sessionId, docs)
-      .then((r) => {
-        endPendingAttach(pendingId, r.ok);
-        clearReadingNotice();
-        // Refusals are SHOWN. `attachFiles` is idle-only, and a drop that
-        // silently did nothing mid-turn would read as a broken drop target
-        // (the same no-op-silently failure the M6 audit found on setWorkspace).
-        if (!r.ok) {
-          if (r.message === "a turn is in progress") {
-            refuseForTurn();
-            return;
-          }
-          sessionStore.setComposerNotice(
-            r.message === "too many files at once"
-              ? t("composer.attach.tooMany")
-              : t("composer.attach.failed"),
-          );
-        }
-      })
-      // A rejected IPC call (handler threw) must land in the same notice, not
-      // as an unhandled rejection with a drop that looked like it worked.
-      .catch(() => {
-        endPendingAttach(pendingId, false);
-        clearReadingNotice();
-        sessionStore.setComposerNotice(t("composer.attach.failed"));
-      })
-      .finally(() => {
-        reading.current = false;
-        setReadingDoc(false);
-      });
-  };
+  // The draft's lines and the line's height (useComposerLines.ts): every
+  // height of the composer grows by the lines past two.
+  const { measureRef, inputLines, linePx } = useComposerLines(text);
 
   // Ctrl/⌘+L and Ctrl/⌘+U (ADR 0082): the caret into the composer, and the
   // paperclip — each refused exactly when its control is (a disabled
@@ -1496,29 +950,6 @@ export function Composer(): JSX.Element {
     if (!busy) onPickAttachments();
     return true;
   });
-  const onPickAttachments = (): void => {
-    // One picker at a time: a second Ctrl+U before the dialog was up opened
-    // another (release review 2026-10-22).
-    if (pickerOpen.current) return;
-    pickerOpen.current = true;
-    void bridge
-      .pickAttachments()
-      .then((paths) => {
-        if (paths !== null) sendAttachments(paths);
-      })
-      .finally(() => {
-        pickerOpen.current = false;
-        // Caret handoff: whether the user picked files or cancelled, the
-        // next act is typing — put the caret in the field. Any expansion the
-        // dialog's close causes is then explained by a visible caret (the
-        // owner's report: cancel re-expanded the composer with focus stuck
-        // on the attach button and no caret anywhere). Explicit set beside
-        // focus(), same rationale as the turn-end refocus.
-        taRef.current?.focus({ preventScroll: true });
-        setFocusWithin(true);
-      });
-  };
-
   return (
     <>
       {/* The notice pill (rewind spill, attach refusals) floats above the
@@ -1564,123 +995,19 @@ export function Composer(): JSX.Element {
           it. Offered in the held card's place and shape, only while the
           session is idle; pressing it sends the 继续 turn. */}
       {resumable && !busy && bridge.continueInterrupted !== undefined && (
-        <section
-          className="composer-held composer-resume"
-          aria-label={t("composer.resume.aria")}
-          data-testid="composer-resume"
-        >
-          <span className="composer-held__icon" aria-hidden="true">
-            <svg
-              viewBox="0 0 14 14"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <circle cx="7" cy="7" r="5.6" />
-              <path d="M5.6 4.6v4.8M8.4 4.6v4.8" />
-            </svg>
-          </span>
-          <span className="composer-held__text">
-            {t("composer.resume.text")}
-          </span>
-          <span className="composer-held__actions">
-            <button
-              type="button"
-              className="composer-held__action composer-held__action--steer"
-              onClick={() => void sessionStore.continueInterrupted()}
-            >
-              <svg
-                viewBox="0 0 11 11"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M3 2l5.5 3.5L3 9z" />
-              </svg>
-              {t("composer.resume.action")}
-            </button>
-          </span>
-        </section>
+        <ComposerResumeCard t={t} sessionStore={sessionStore} />
       )}
       {held !== null && (
-        <section
-          ref={heldCardRef}
-          className={`composer-held${suppressed ? " is-suppressed" : ""}`}
-          aria-label={t("composer.hold.aria")}
-          title={t("composer.hold.label")}
-          data-testid="composer-held"
-        >
-          <span className="composer-held__icon" aria-hidden="true">
-            <svg
-              viewBox="0 0 14 14"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <circle cx="7" cy="7" r="5.6" />
-              <path d="M7 4.2V7l1.9 1.4" />
-            </svg>
-          </span>
-          <span className="composer-held__text">
-            {quotedMessagePreview(held)}
-          </span>
-          <span className="composer-held__actions">
-            {canSteer && (
-              <button
-                type="button"
-                className="composer-held__action composer-held__action--steer"
-                onClick={onSteer}
-              >
-                <svg
-                  viewBox="0 0 11 11"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M1.5 5.5h8M6 2l3.5 3.5L6 9" />
-                </svg>
-                {t("composer.hold.steer")}
-              </button>
-            )}
-            <button
-              type="button"
-              className="composer-held__action"
-              onClick={onEditHeld}
-            >
-              {t("composer.hold.edit")}
-            </button>
-            <button
-              type="button"
-              className="composer-held__action composer-held__action--discard"
-              aria-label={t("composer.hold.discard")}
-              title={t("composer.hold.discard")}
-              onClick={() => sessionStore.clearHeld()}
-            >
-              <svg
-                viewBox="0 0 10 10"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.6"
-                strokeLinecap="round"
-                aria-hidden="true"
-              >
-                <path d="M2.5 2.5l5 5M7.5 2.5l-5 5" />
-              </svg>
-            </button>
-          </span>
-        </section>
+        <ComposerHeldCard
+          heldCardRef={heldCardRef}
+          suppressed={suppressed}
+          t={t}
+          held={held}
+          canSteer={canSteer}
+          onSteer={onSteer}
+          onEditHeld={onEditHeld}
+          sessionStore={sessionStore}
+        />
       )}
       <form
         ref={composerRef}
@@ -1707,61 +1034,11 @@ export function Composer(): JSX.Element {
           if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
           setFocusWithin(false);
         }}
-        onPaste={(e) => {
-          // A screenshot is Ctrl+V, not a file picker (ADR 0048 §4) — clipboard
-          // bytes with no path at all, which is why staging takes bytes as a
-          // first-class input rather than only paths.
-          const files = Array.from(e.clipboardData.files).filter((f) =>
-            f.type.startsWith("image/"),
-          );
-          if (files.length === 0) return; // ordinary text paste: leave it alone
-          e.preventDefault();
-          if (busy) {
-            refuseForTurn();
-            return;
-          }
-          void Promise.all(
-            files.map(async (f) => ({
-              // A pasted screenshot's File carries a generic name ("image.png")
-              // or none; the fallback keeps the record row readable.
-              name: f.name.length > 0 ? f.name : `pasted-${pasteName(f.type)}`,
-              bytes: new Uint8Array(await f.arrayBuffer()),
-            })),
-          ).then((items) => images.stageBytes(items));
-        }}
-        onDragEnter={(e) => {
-          if (!e.dataTransfer.types.includes("Files")) return;
-          dragDepth.current += 1;
-          setDragOver(true);
-        }}
-        onDragOver={(e) => {
-          // Without preventDefault the browser navigates to the dropped file and
-          // the drop handler never runs — the classic silent-nothing-happens.
-          if (e.dataTransfer.types.includes("Files")) e.preventDefault();
-        }}
-        onDragLeave={() => {
-          dragDepth.current = Math.max(0, dragDepth.current - 1);
-          if (dragDepth.current === 0) setDragOver(false);
-        }}
-        onDrop={(e) => {
-          if (!e.dataTransfer.types.includes("Files")) return;
-          e.preventDefault();
-          dragDepth.current = 0;
-          setDragOver(false);
-          // Electron 43 removed File.path; only the preload can resolve a real
-          // path (webUtils), so the File objects never leave this handler.
-          const paths = Array.from(e.dataTransfer.files)
-            .map((f) => bridge.pathForFile(f))
-            .filter((p) => p.length > 0);
-          sendAttachments(paths);
-          // Same caret handoff as the picker: after a drop you type the
-          // message that goes with the files. Busy drops surface a refusal
-          // notice instead — a disabled textarea can't take the caret.
-          if (!busy) {
-            taRef.current?.focus({ preventScroll: true });
-            setFocusWithin(true);
-          }
-        }}
+        onPaste={onPaste}
+        onDragEnter={onDragEnter}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
       >
         {/* Herta's tide wave living at the composer's floor (glass-wave merge,
           2026-07-05): inside the composer it tracks the composer's width when
@@ -1776,203 +1053,30 @@ export function Composer(): JSX.Element {
           the × removes a picture as if it had never arrived, which is the
           whole reason staging exists on an append-only record. */}
         {images.staged.length > 0 && (
-          <ul className="composer-staged" aria-label={t("composer.staged")}>
-            {images.staged.map((img) => (
-              <li className="composer-staged__item" key={img.id}>
-                {/* Click-to-enlarge (ADR 0048 §4a): checking WHICH screenshot
-                  this is before sending is exactly when it matters — the ×
-                  is the take-back, this is the look. */}
-                <button
-                  type="button"
-                  className="composer-staged__open"
-                  aria-label={`${t("lightbox.open")} ${img.name}`}
-                  onClick={() => openLightbox(img)}
-                >
-                  <img
-                    className="composer-staged__thumb"
-                    src={attachmentImageUrl(img.path)}
-                    alt={img.name}
-                    title={img.name}
-                    draggable={false}
-                  />
-                </button>
-                <button
-                  type="button"
-                  className="composer-staged__remove"
-                  aria-label={`${t("composer.staged.remove")} ${img.name}`}
-                  onClick={() => images.unstage(img.id)}
-                >
-                  <svg
-                    viewBox="0 0 10 10"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M2.5 2.5l5 5M7.5 2.5l-5 5" />
-                  </svg>
-                </button>
-              </li>
-            ))}
-          </ul>
+          <ComposerStaged images={images} openLightbox={openLightbox} t={t} />
         )}
         {/* The 插话 tag (ADR 0085 §9): while it shows, what is sent goes
           to 板砖's run as a steer; × gives the composer back to Herta.
           Quotes from the viewer's page (ADR 0078 §6): the source rides
           the message when it is sent; × takes one back. */}
         {hasQuotes && (
-          <ul className="composer-quotes">
-            {steerOn && (
-              <li className="composer-quote composer-steer-tag">
-                <span className="composer-quote__label">
-                  {t("composer.steer.tag")}
-                </span>
-                <button
-                  type="button"
-                  className="composer-quote__remove"
-                  aria-label={t("composer.steer.off")}
-                  onClick={() => sessionStore.setComposerSteer(false)}
-                >
-                  <svg
-                    viewBox="0 0 10 10"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M2.5 2.5l5 5M7.5 2.5l-5 5" />
-                  </svg>
-                </button>
-              </li>
-            )}
-            {composerQuotes.map((q) => (
-              <li className="composer-quote" key={q.id}>
-                <svg
-                  className="composer-quote__icon"
-                  viewBox="0 0 13 13"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M3 9.5c-.3-1.8.3-3.4 2-4.2M7.5 9.5c-.3-1.8.3-3.4 2-4.2" />
-                </svg>
-                <span className="composer-quote__label">
-                  {chipLabel(q, lang)}
-                </span>
-                <span className="composer-quote__preview">
-                  {q.title ??
-                    q.text.split("\n").find((l) => l.trim().length > 0) ??
-                    ""}
-                </span>
-                <button
-                  type="button"
-                  className="composer-quote__remove"
-                  aria-label={`${t("composer.quote.remove")} ${chipLabel(q, lang)}`}
-                  onClick={() => sessionStore.removeComposerQuote(q.id)}
-                >
-                  <svg
-                    viewBox="0 0 10 10"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M2.5 2.5l5 5M7.5 2.5l-5 5" />
-                  </svg>
-                </button>
-              </li>
-            ))}
-          </ul>
+          <ComposerQuotes
+            steerOn={steerOn}
+            composerQuotes={composerQuotes}
+            lang={lang}
+            t={t}
+            sessionStore={sessionStore}
+          />
         )}
         {mentionOpen && (
-          <div
-            id="composer-mentions"
-            className="composer-mentions"
-            role="listbox"
-            aria-label={t("composer.mentions.aria")}
-          >
-            <div
-              className="composer-mentions__scroll"
-              ref={fadeEdges}
-              onScroll={(e) => fadeEdges(e.currentTarget)}
-            >
-              {mentionMatches.map((item, i) => {
-                const active = item === mentionActive;
-                const firstFile =
-                  item.kind === "file" &&
-                  mentionMatches[i - 1]?.kind !== "file";
-                const option = (children: JSX.Element): JSX.Element => (
-                  <button
-                    key={item.kind === "brick" ? "@brick" : item.path}
-                    id={`composer-mention-${i}`}
-                    type="button"
-                    role="option"
-                    // The caret stays in the textarea; the keys it takes move
-                    // the highlight, so an option is never tabbed to.
-                    tabIndex={-1}
-                    aria-selected={active}
-                    className={`composer-mentions__item${item.kind === "brick" ? " is-brick" : ""}${active ? " is-active" : ""}`}
-                    // mousedown, not click: the textarea keeps the caret.
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      pickMention(item);
-                    }}
-                    onMouseEnter={() => setMentionIndex(i)}
-                  >
-                    {children}
-                  </button>
-                );
-                if (item.kind === "brick") {
-                  return option(
-                    <>
-                      <span className="composer-mentions__name">
-                        {lang === "en" ? "@brick" : "@板砖"}
-                      </span>
-                      <span className="composer-mentions__desc">
-                        {t("composer.mentions.brick")}
-                      </span>
-                    </>,
-                  );
-                }
-                const cut = item.path.lastIndexOf("/");
-                const name = item.path.slice(cut + 1);
-                const dir = cut >= 0 ? item.path.slice(0, cut) : "";
-                const folder = item.dir === true;
-                return (
-                  <Fragment key={item.path}>
-                    {firstFile && (
-                      // What the rows below are — the list says so itself.
-                      <div
-                        className="composer-mentions__section"
-                        aria-hidden="true"
-                      >
-                        {t("composer.mentions.files")}
-                      </div>
-                    )}
-                    {option(
-                      <>
-                        <FileTypeIcon
-                          path={item.path}
-                          dir={folder}
-                          className="composer-mentions__icon"
-                        />
-                        <span className="composer-mentions__name">{name}</span>
-                        {dir.length > 0 && (
-                          <span className="composer-mentions__dir">{dir}</span>
-                        )}
-                      </>,
-                    )}
-                  </Fragment>
-                );
-              })}
-            </div>
-          </div>
+          <ComposerMentions
+            mentionMatches={mentionMatches}
+            mentionActive={mentionActive}
+            pickMention={pickMention}
+            setMentionIndex={setMentionIndex}
+            lang={lang}
+            t={t}
+          />
         )}
         <div className="composer-input-wrap">
           {/* The draft as the textarea wraps it, unseen: its height is how

@@ -1352,6 +1352,42 @@ const GIT_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--attr-source",
 ]);
 
+/** git's options before the subcommand that change only WHERE it works or
+ *  how it prints, never what it runs or writes (2026-11-18). `-c`,
+ *  `--config-env`, `--exec-path`, `-p` (a pager from config), `--namespace`,
+ *  `--super-prefix`, `--attr-source` and `--bare` are not among them. A
+ *  directory outside the workspace was refused before this is asked. */
+const GIT_INERT_GLOBAL_FLAGS: ReadonlySet<string> = new Set([
+  "--no-pager",
+  "-P",
+  "--no-replace-objects",
+  "--no-optional-locks",
+  "--literal-pathspecs",
+  "--glob-pathspecs",
+  "--noglob-pathspecs",
+  "--icase-pathspecs",
+]);
+const GIT_INERT_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-C",
+  "--git-dir",
+  "--work-tree",
+]);
+
+/** Whether every global option in front of a git subcommand is inert. */
+function gitGlobalsOnlyMove(globals: readonly string[]): boolean {
+  for (let i = 0; i < globals.length; i += 1) {
+    const a = globals[i] as string;
+    if (GIT_INERT_GLOBAL_FLAGS.has(a)) continue;
+    if (GIT_INERT_GLOBAL_VALUE_FLAGS.has(a)) {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("--git-dir=") || a.startsWith("--work-tree=")) continue;
+    return false;
+  }
+  return true;
+}
+
 /**
  * Where the subcommand actually is — `git -C sub reset --hard` puts it at 3,
  * not 1.
@@ -2369,6 +2405,91 @@ const FIND_ACTION_PREDICATES: ReadonlySet<string> = new Set([
   "-fls",
 ]);
 
+/** The programs a find may `-exec` and still only read (owner 2026-11-16). */
+const FIND_READ_ONLY_EXEC: ReadonlySet<string> = new Set([
+  "wc",
+  "grep",
+  "cat",
+  "head",
+  "ls",
+]);
+
+/**
+ * Whether every action of a find runs a program that only reads: each is an
+ * `-exec` or `-execdir` of `wc`, `grep`, `cat`, `head` or `ls`, and there is
+ * at least one (owner 2026-11-16). `-delete`, `-ok`, `-fprint` and an `-exec`
+ * of anything else leave it a find that writes or runs, as before.
+ */
+export function findReadsOnly(argv: readonly string[]): boolean {
+  let actions = 0;
+  for (let i = 1; i < argv.length; i += 1) {
+    const a = argv[i] as string;
+    if (!FIND_ACTION_PREDICATES.has(a)) continue;
+    if (a !== "-exec" && a !== "-execdir") return false;
+    const program = argv[i + 1];
+    if (
+      program === undefined ||
+      !FIND_READ_ONLY_EXEC.has(interpreterName(program))
+    ) {
+      return false;
+    }
+    // To the group's end: `;` (however escaped) or `+`. A group with no end
+    // is a line find refuses; it is not read as one that only reads.
+    let j = i + 2;
+    while (j < argv.length && !FIND_GROUP_END.test(argv[j] as string)) j += 1;
+    if (j >= argv.length) return false;
+    i = j;
+    actions += 1;
+  }
+  return actions > 0;
+}
+
+/** The word that ends an `-exec` group: `;`, however escaped, or `+`. */
+const FIND_GROUP_END = /^(\\?;|\+)$/;
+/** The words of an `-exec` group that are find's, not the program's. */
+const FIND_GROUP_WORD = /^(\\?;|\+|\{\})$/;
+
+/**
+ * `find -L` / `-follow` dereference symlinks during traversal, so `find`
+ * escapes the repo through an in-workspace directory symlink and discloses
+ * out-of-workspace/credential file NAMES — the operand-only reader guard
+ * never sees the walked tree (audit T3.4 review). ASK (the flag is visible
+ * in the command).
+ */
+function findFollowsLinks(argv: readonly string[]): Verdict | null {
+  if (!argv.includes("-L") && !argv.includes("-follow")) return null;
+  return {
+    kind: "ask",
+    risk: "workspace_read",
+    code: "command_ask_reader_path",
+    reason:
+      "find -L/-follow dereferences symlinks during traversal, escaping the workspace guard",
+  };
+}
+
+/**
+ * A find that only reads, started inside `.herta` or the harness's home
+ * (`find .herta -exec cat {} +`): refused, as it was while every `-exec`
+ * counted as a write there (owner 2026-11-16 made the read-only ones an
+ * ordinary ask, for a walk of the workspace). The write guard places the
+ * start point, however it is spelled; a caller without one gets no check.
+ */
+function findReadsInHarnessState(
+  argv: readonly string[],
+  guard: WriteGuard | undefined,
+): Verdict | null {
+  if (guard === undefined) return null;
+  for (const start of findStartPoints(argv.slice(1))) {
+    if (guard.path(start) === null) continue;
+    return {
+      kind: "block",
+      code: "command_blocked",
+      reason: `find reads inside ${start} — the harness's own state (its records, memory, logs); a page or an attachment there is read by its full path`,
+    };
+  }
+  return null;
+}
+
 /**
  * Options that turn an allow-listed program into an arbitrary-program
  * launcher, a file writer, or a config-injection vector — keyed by the
@@ -2585,6 +2706,294 @@ function escapeHatchFlag(
   return null;
 }
 
+/** A package directory spelled so that what the caller resolves is what
+ *  npm gets: no `~` (bash expands it, the resolver does not), no variable,
+ *  substitution, pattern or brace list. */
+const PLAIN_PACKAGE_DIR = /^(?!~)[^$`*?[{]*$/;
+/** A path with a `.herta` segment anywhere: a test script there is the
+ *  harness's state, not the project's (and a managed workspace's absolute
+ *  path, under `~/.herta/workspaces`, asks too — spell it relative). */
+const HERTA_SEGMENT = /(^|[\\/])\.herta([\\/]|$)/i;
+
+/** The flags that move npm or pnpm to another package's directory. */
+const PACKAGE_DIR_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["npm", new Set(["--prefix", "-C"])],
+  ["pnpm", new Set(["--prefix", "-C", "--dir"])],
+]);
+
+/**
+ * `npm test --prefix pkg`, `pnpm -C pkg test`: a test-script run in another
+ * package's directory (owner 2026-11-16). The argv without its directory
+ * flags when every one names a directory the caller says is inside the
+ * workspace and what is left is `test`, `t` or `run test`; null otherwise,
+ * and the flag keeps asking as the hatch it is (`npm test --prefix ../evil`
+ * runs another folder's script: red team 2026-08-24). An attached short form
+ * (`-Cpkg`) is not read.
+ */
+function testRunInWorkspaceDir(
+  argv: readonly string[],
+  opts: ClassifyCommandOpts | undefined,
+): readonly string[] | null {
+  const inside = opts?.insideWorkspace;
+  if (inside === undefined) return null;
+  const program = interpreterName(argv[0] as string);
+  const flags = PACKAGE_DIR_FLAGS.get(program);
+  if (flags === undefined) return null;
+  const rest: string[] = [argv[0] as string];
+  let moved = false;
+  for (let i = 1; i < argv.length; i += 1) {
+    const a = argv[i] as string;
+    const eq = a.indexOf("=");
+    const name = eq > 0 ? a.slice(0, eq) : a;
+    if (!flags.has(name)) {
+      rest.push(a);
+      continue;
+    }
+    const dir = eq > 0 ? a.slice(eq + 1) : argv[i + 1];
+    if (
+      dir === undefined ||
+      dir === "" ||
+      !PLAIN_PACKAGE_DIR.test(dir) ||
+      HERTA_SEGMENT.test(dir) ||
+      !inside(dir)
+    ) {
+      return null;
+    }
+    if (eq <= 0) i += 1;
+    moved = true;
+  }
+  if (!moved) return null;
+  const isTestRun =
+    rest[1] === "test" ||
+    (program === "npm" && rest[1] === "t") ||
+    (rest[1] === "run" && rest[2] === "test");
+  return isTestRun ? rest : null;
+}
+
+/** A pnpm package selector by NAME: `web`, `@app/web`, `@app/*`, with the
+ *  graph marks `...` and `^` around it. Not a path (`.`, `./pkg`,
+ *  `{../other}`, `[origin/main]`): those name directories or git ranges. */
+const PNPM_NAME_SELECTOR =
+  /^(?:\.\.\.)?\^?(?![.])(?:@[a-z0-9_*-][a-z0-9._*-]*\/)?[a-z0-9_*-][a-z0-9._*-]*\^?(?:\.\.\.)?$/i;
+
+/** `pnpm --filter <name> test` / `pnpm -F <name> run test` (owner
+ *  2026-11-16): one workspace package's test script, chosen by name. */
+function pnpmFilteredTestRun(argv: readonly string[]): boolean {
+  let i = 1;
+  const a = argv[i];
+  let selector: string | undefined;
+  if (a === "--filter" || a === "-F") {
+    selector = argv[i + 1];
+    i += 2;
+  } else if (a?.startsWith("--filter=") === true) {
+    selector = a.slice("--filter=".length);
+    i += 1;
+  } else {
+    return false;
+  }
+  if (selector === undefined || !PNPM_NAME_SELECTOR.test(selector)) {
+    return false;
+  }
+  return argv[i] === "test" || (argv[i] === "run" && argv[i + 1] === "test");
+}
+
+/** vitest's own reporters that print and write nothing. `html`, `blob`,
+ *  and `json` / `junit` with an output file, write; a path loads a module. */
+const VITEST_PRINT_REPORTERS: ReadonlySet<string> = new Set([
+  "default",
+  "basic",
+  "verbose",
+  "dot",
+  "tap",
+  "tap-flat",
+  "tree",
+  "hanging-process",
+  "github-actions",
+]);
+
+/** The scripts whose handed-on arguments are read (owner 2026-11-20): the
+ *  test script, for any flag that writes or loads a file; the lint script,
+ *  for a fix. `typecheck` is not read. */
+const CHECKED_SCRIPTS: ReadonlySet<string> = new Set(["test", "lint"]);
+
+/**
+ * What an npm or pnpm run of the test or lint script hands the script beyond
+ * its plain run, and which script (ADR 0045 amendments 2026-11-20); null when
+ * the line is not a run of either. npm hands on only what follows `--` (its
+ * own flags before that are npm's), pnpm everything after the script's name.
+ * A `--filter`, `-C` or `--prefix` in front was read before this.
+ */
+function scriptPassedArgs(
+  argv: readonly string[],
+): { readonly script: string; readonly args: readonly string[] } | null {
+  const pm = interpreterName(argv[0] as string);
+  let i = 1;
+  if (pm === "pnpm") {
+    for (;;) {
+      const a = argv[i];
+      if (a === "--filter" || a === "-F") i += 2;
+      else if (a?.startsWith("--filter=") === true) i += 1;
+      else break;
+    }
+  }
+  let name = argv[i];
+  if (name === "run") {
+    i += 1;
+    name = argv[i];
+  } else if (pm === "npm" && name === "t") {
+    name = "test";
+  }
+  if (name === undefined || !CHECKED_SCRIPTS.has(name)) return null;
+  const rest = argv.slice(i + 1);
+  if (pm === "npm") {
+    const dash = rest.indexOf("--");
+    return { script: name, args: dash < 0 ? [] : rest.slice(dash + 1) };
+  }
+  return { script: name, args: rest.filter((a) => a !== "--") };
+}
+
+/** A lint flag that rewrites the files it checks (owner 2026-11-20): the
+ *  write goes round the editor's diff and undo. */
+const LINT_FIX_FLAGS: ReadonlySet<string> = new Set(["--fix", "--write"]);
+
+/** What a script is handed that writes or loads a file, as written; null
+ *  when nothing is. */
+function scriptFlagThatWrites(passed: {
+  readonly script: string;
+  readonly args: readonly string[];
+}): string | null {
+  if (passed.script === "lint") {
+    return (
+      passed.args.find((a) => LINT_FIX_FLAGS.has(a.split("=")[0] as string)) ??
+      null
+    );
+  }
+  return writingOrLoadingFlag(passed.args);
+}
+
+/** Flags, across the common runners and linters, that write a file the
+ *  plain run does not or load one it would not: snapshots, coverage, an
+ *  output file, a fix, another config or root, a setup file, a module. */
+const WRITING_OR_LOADING_FLAGS: ReadonlySet<string> = new Set([
+  "-u",
+  "--update",
+  "--updateSnapshot",
+  "--update-snapshots",
+  "--coverage",
+  "--collectCoverage",
+  "--outputFile",
+  "--output-file",
+  "--fix",
+  "--write",
+  "--apply",
+  "--apply-unsafe",
+  "-c",
+  "--config",
+  "--root",
+  "--rootDir",
+  "--roots",
+  "--dir",
+  "--setupFiles",
+  "--setup-files",
+  "--setupFilesAfterEnv",
+  "--globalSetup",
+  "--global-setup",
+  "--globalTeardown",
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "--preload",
+  "--testResultsProcessor",
+  "--testSequencer",
+  "--snapshotResolver",
+  "--resolver",
+]);
+
+/** The first argument that writes or loads a file, as written; null when
+ *  none does. A reporter is one unless it is a printing one by name. */
+function writingOrLoadingFlag(args: readonly string[]): string | null {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i] as string;
+    if (!a.startsWith("-")) continue;
+    const eq = a.indexOf("=");
+    const name = eq > 0 ? a.slice(0, eq) : a;
+    if (WRITING_OR_LOADING_FLAGS.has(name) || name.startsWith("--coverage.")) {
+      return a;
+    }
+    if (name === "--reporter" || name === "--reporters") {
+      const value = eq > 0 ? a.slice(eq + 1) : args[i + 1];
+      if (value === undefined || !VITEST_PRINT_REPORTERS.has(value)) return a;
+      if (eq <= 0) i += 1;
+    }
+  }
+  return null;
+}
+
+/** vitest flags that only select tests or shape the run, with no value. */
+const VITEST_PLAIN_FLAGS: ReadonlySet<string> = new Set([
+  "--bail",
+  "--silent",
+  "--no-color",
+  "--passWithNoTests",
+  "--no-file-parallelism",
+  "--allowOnly",
+  "--hideSkippedTests",
+]);
+
+/** vitest flags that take a value naming no file: a test-name pattern, a
+ *  project's name, a number, a pool. */
+const VITEST_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-t",
+  "--testNamePattern",
+  "--project",
+  "--maxWorkers",
+  "--minWorkers",
+  "--pool",
+  "--testTimeout",
+  "--retry",
+  "--shard",
+  "--bail",
+]);
+
+/**
+ * Whether `vitest run`'s arguments only select and report (owner
+ * 2026-11-16). Positional arguments are name filters matched inside the
+ * project's root, not paths it reads. Everything else asks: `--config`,
+ * `--root`, `--dir`, a reporter that is a path or writes, `--outputFile`,
+ * `--update`, `--coverage.*`, `--globalSetup`, `--setupFiles` and any flag
+ * this list does not name.
+ */
+function vitestArgsAreSafe(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i] as string;
+    if (!a.startsWith("-")) continue;
+    const eq = a.indexOf("=");
+    const name = eq > 0 ? a.slice(0, eq) : a;
+    const attached = eq > 0 ? a.slice(eq + 1) : undefined;
+    if (name === "--reporter") {
+      const value = attached ?? args[i + 1];
+      if (value === undefined || !VITEST_PRINT_REPORTERS.has(value)) {
+        return false;
+      }
+      if (attached === undefined) i += 1;
+      continue;
+    }
+    if (attached === undefined && VITEST_PLAIN_FLAGS.has(name)) continue;
+    if (VITEST_VALUE_FLAGS.has(name)) {
+      if (attached === undefined) {
+        const value = args[i + 1];
+        if (value === undefined || value.startsWith("-")) return false;
+        i += 1;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 /** Block-tier scan of a whole shell body — every segment, exec-wrappers
  *  peeled, nested interpreters unwrapped. Shared with the minimal contract's
  *  shell-string classifier (ADR 0040), which layers the ask/allow tiers on
@@ -2671,6 +3080,11 @@ export interface ClassifyCommandOpts {
   /** The processes that are this app (2026-11-04): a kill aimed at one of
    *  them is blocked. Absent → no such check. */
   host?: HostIdentity;
+  /** True when a directory operand, resolved from the command's own cwd,
+   *  stays inside the workspace (owner 2026-11-16): `npm test --prefix pkg`
+   *  allows only then. Only the caller can resolve it. Absent → a directory
+   *  flag keeps asking, as before. */
+  insideWorkspace?(dir: string): boolean;
 }
 
 /** See `ClassifyCommandOpts.writeGuard`. `path` and `body` return a denial
@@ -3056,6 +3470,10 @@ function harnessReach(
     if (guard.holds === undefined) return null;
     const action = argv.find((a) => FIND_ACTION_PREDICATES.has(a));
     if (action === undefined) return null;
+    // A find that only reads (`-exec wc -l {} +`) changes nothing in .herta:
+    // it asks as the read it is, below, which a review can answer (owner
+    // 2026-11-16). It landed here, in the class no review answers.
+    if (findReadsOnly(argv)) return null;
     const start = findStartPoints(argv.slice(1)).find(
       (s) => guard.holds?.(s) === true,
     );
@@ -3266,6 +3684,8 @@ export function writtenOperands(argv: readonly string[]): string[] {
   }
   if (id === "find") {
     if (!args.some((a) => FIND_ACTION_PREDICATES.has(a))) return [];
+    // A find whose every action only reads writes nothing (owner 2026-11-16).
+    if (findReadsOnly(["find", ...args])) return [];
     const out = findStartPoints(args);
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i] as string;
@@ -3640,6 +4060,29 @@ function classifyCommandTiers(
   // any file (red team 2026-08-24). Enumerating two members of a family is how
   // that family gets used.
   if (a0 === "find") {
+    // Every action only reads (`-exec wc -l {} +`, `-exec grep -l x {} +`):
+    // a read of every match, which can reach files a single read would be
+    // refused, so it asks as `grep -r` does, in a class a review can answer
+    // (owner 2026-11-16).
+    if (findReadsOnly(argv)) {
+      return (
+        findReadsInHarnessState(argv, opts?.writeGuard) ??
+        findFollowsLinks(argv) ??
+        // Judged as a plain find is, with the exec'd readers' own operands
+        // (`-exec cat ~/.ssh/id_rsa \;`): the realpath half of the reader
+        // guard runs only on a line that allows, and this one asks.
+        readerArgvGuard(
+          argv.filter((a) => !FIND_GROUP_WORD.test(a)),
+          live,
+        ) ?? {
+          kind: "ask",
+          risk: "workspace_read",
+          code: "command_ask_recursive_read",
+          reason:
+            "find runs a reader on every match — it can read files the credential denylist keeps from a single read; prefer git grep, or name the files",
+        }
+      );
+    }
     const action = argv.find((a) => FIND_ACTION_PREDICATES.has(a));
     if (action !== undefined) {
       return {
@@ -3659,8 +4102,13 @@ function classifyCommandTiers(
   // `npm test --prefix ../evil`, `cargo test --config build.rustc-wrapper=…`,
   // `go test -exec 'sh -c …'`, `node --test --test-reporter ./r.mjs` —
   // all allow, all arbitrary execution or arbitrary file access).
+  // `npm test --prefix pkg`: the directory flag is one of npm's hatches, and
+  // it is cleared only when it names a directory inside the workspace and the
+  // command is a test-script run (owner 2026-11-16). The rest of the argv is
+  // still read for every other hatch.
+  const scopedTest = testRunInWorkspaceDir(argv, opts);
   const hatch = escapeHatchFlag(
-    argv,
+    scopedTest ?? argv,
     opts?.shell === true && opts.unresolved === true,
   );
   if (hatch !== null) {
@@ -3719,10 +4167,50 @@ function classifyCommandTiers(
   }
 
   // PHASE 5 — ALLOW
+
+  // What a project script is handed beyond its plain run (ADR 0045
+  // amendment 2026-11-20, owner): `pnpm test -- -u` rewrote snapshots and
+  // `npm test -- --reporter ./x.js` loaded a file with no card. A flag that
+  // writes or loads a file makes the line ask; a filter (`-- parser`) does
+  // not. So does a fix handed to the lint script (`pnpm lint --fix`).
+  if (a0 === "npm" || a0 === "pnpm") {
+    const passed = scriptPassedArgs(scopedTest ?? argv);
+    const flag = passed === null ? null : scriptFlagThatWrites(passed);
+    if (flag !== null) {
+      return {
+        kind: "ask",
+        risk: "workspace_write",
+        code: "command_ask_script",
+        reason: `${a0} passes ${flag} to the project's script — it writes or loads a file a plain run does not`,
+      };
+    }
+  }
+  //
+  // Every command this phase allows runs code the workspace holds: a test
+  // script, a lint or typecheck script, a test runner reading the project's
+  // own config. The allow tier says "the project's own checks", not "nothing
+  // runs" (ADR 0087).
   if (
     (a0 === "npm" || a0 === "pnpm") &&
     (argv[1] === "test" ||
-      (argv[1] === "run" && (argv[2] === "test" || argv[2] === "lint")))
+      (argv[1] === "run" &&
+        (argv[2] === "test" || argv[2] === "lint" || argv[2] === "typecheck")))
+  ) {
+    return { kind: "allow" };
+  }
+  // A test script in a package inside the workspace (`npm test --prefix pkg`,
+  // `pnpm -C pkg test`), the directory checked above (owner 2026-11-16).
+  if (scopedTest !== null) return { kind: "allow" };
+  // One workspace package's tests (`pnpm --filter @app/web test`), selected
+  // by NAME (owner 2026-11-16). A path selector (`./pkg`, `{../other}`) asks:
+  // it can name a directory anywhere.
+  if (a0 === "pnpm" && pnpmFilteredTestRun(argv)) return { kind: "allow" };
+  // `vitest run` over the project's own config, with the flags that select
+  // or report and nothing that loads a file or writes one (owner 2026-11-16).
+  if (
+    a0 === "vitest" &&
+    argv[1] === "run" &&
+    vitestArgsAreSafe(argv.slice(2))
   ) {
     return { kind: "allow" };
   }
@@ -3733,9 +4221,11 @@ function classifyCommandTiers(
   // One difference from `pnpm run lint`: where the package has no `lint`
   // script, pnpm runs a `lint` program from `node_modules/.bin` instead of
   // failing. That is the project's own code either way, as a script is.
+  // `pnpm typecheck` joined them on 2026-11-16 (the owner), the way `pnpm
+  // lint` did.
   if (
     (a0 === "npm" && argv[1] === "t") ||
-    (a0 === "pnpm" && argv[1] === "lint")
+    (a0 === "pnpm" && (argv[1] === "lint" || argv[1] === "typecheck"))
   ) {
     return { kind: "allow" };
   }
@@ -3959,11 +4449,43 @@ function classifyCommandTiers(
     };
   }
   if (a0 === "git" && typeof argv[1] === "string") {
+    // A read behind a global option (`git -C sub status`, `git --no-pager
+    // log`) still asks (2026-08-25), but as the read it is: it said "git -C
+    // changes the repository", naming the option as the subcommand (review
+    // 2026-11-10). Only options that move where git works or how it prints;
+    // the line without them must be one this tier allows.
+    // Behind options that only move it, the line is what it is without them:
+    // that verdict, or this class where that verdict is an allow.
+    const front = gitSub !== null && gitSub > 1 ? argv.slice(1, gitSub) : [];
+    if (gitSub !== null && gitSubName !== null && front.length > 0) {
+      if (gitGlobalsOnlyMove(front)) {
+        const plain = classifyCommandTiers(
+          ["git", ...argv.slice(gitSub)],
+          opts,
+        );
+        if (plain.kind !== "allow") return plain;
+        return {
+          kind: "ask",
+          risk: "workspace_read",
+          code: "command_ask_git_option",
+          reason: `git ${gitSubName} only reads; it asks because the allow tier does not read an option in front of it (${front.join(" ")}) — without it (cd into the directory instead of -C) it needs no approval`,
+        };
+      }
+      return {
+        kind: "ask",
+        risk: "workspace_write",
+        code: "command_ask_vcs",
+        reason: `git ${gitSubName} behind ${front.join(" ")} — an option the allow tier does not read, which can change what git runs or where it writes`,
+      };
+    }
     return {
       kind: "ask",
       risk: "workspace_write",
       code: "command_ask_vcs",
-      reason: `git ${argv[1]} changes the repository`,
+      reason:
+        gitSubName === null
+          ? `git ${argv.slice(1).join(" ")} names no subcommand the harness can read`
+          : `git ${gitSubName} changes the repository`,
       // A plain `git commit` (or `--continue`) mid-merge/rebase concludes
       // the user's half-finished operation — the card should say so
       // (ADR 0049 §5; note only, the tier is unchanged).
@@ -3979,21 +4501,9 @@ function classifyCommandTiers(
     );
   }
   if (a0 === "find") {
-    // `-L`/`-follow` dereference symlinks during traversal, so `find` escapes
-    // the repo through an in-workspace directory symlink and discloses
-    // out-of-workspace/credential file NAMES — the operand-only reader guard
-    // never sees the walked tree (audit T3.4 review). ASK (the flag is
-    // visible in the command).
-    if (argv.includes("-L") || argv.includes("-follow")) {
-      return {
-        kind: "ask",
-        risk: "workspace_read",
-        code: "command_ask_reader_path",
-        reason:
-          "find -L/-follow dereferences symlinks during traversal, escaping the workspace guard",
-      };
-    }
-    return readerArgvGuard(argv, live) ?? { kind: "allow" };
+    return (
+      findFollowsLinks(argv) ?? readerArgvGuard(argv, live) ?? { kind: "allow" }
+    );
   }
   const filter = textFilterVerdict(argv, live);
   if (filter !== null) return filter;

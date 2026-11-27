@@ -1,6 +1,5 @@
 import { existsSync, constants as fsConstants } from "node:fs";
-import { copyFile, mkdir, readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { copyFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -10,7 +9,6 @@ import {
   createSessionHost,
   defaultDirsFor,
   globalMcpConfigPath,
-  type LogQuery,
   type ProviderType,
   recordTail,
   type Session,
@@ -28,38 +26,19 @@ import {
   type PickedElement,
   type ServerHost,
 } from "@herta/core";
-import {
-  jumpRange,
-  pageEnd,
-  pageStart,
-  RECORD_WINDOW_WEIGHT,
-} from "@herta/core/record-window";
-import {
-  canonicalWorkspaceRoot,
-  isGitReadTimeout,
-  isSafeRefName,
-  MAX_LOG_LIMIT,
-  MAX_LOG_QUERY_CHARS,
-  validateWorkspaceRoot,
-} from "@herta/tools";
+import { canonicalWorkspaceRoot, validateWorkspaceRoot } from "@herta/tools";
 import {
   app,
   type BrowserWindow,
   dialog,
   ipcMain,
-  net,
   shell,
   type WebContents,
 } from "electron";
 import { CMD, EVT } from "../preload/channels.js";
-import type {
-  MiniMaxRefusalState,
-  SessionSnapshot,
-} from "../renderer/ipc/bridge-types.js";
+import type { SessionSnapshot } from "../renderer/ipc/bridge-types.js";
 import { slimAgentEventForRenderer } from "../shared/agent-event-wire.js";
-import { isRecordedWebUrl } from "../shared/links.js";
 import { createLiveToolFeed } from "../shared/live-tool-feed.js";
-import type { VoiceEngine } from "./app-global-settings.js";
 import {
   composerPredictionsEnabled,
   type InteractionLang,
@@ -80,112 +59,54 @@ import {
   normalizeModelChoice,
   readAppSettings,
 } from "./app-settings.js";
-import { createAttachProgressRelay } from "./attach-progress-relay.js";
+import { registerAttachmentHandlers } from "./attachment-ipc.js";
 import {
   type AttentionPrefs,
   DEFAULT_ATTENTION_PREFS,
   watchAttention,
 } from "./attention.js";
 import { createElectronAttentionHost } from "./attention-electron.js";
+import { bootstrapOnce } from "./bootstrap-once.js";
 import { createFlowHost, flowDirFor } from "./flow-host.js";
 import { installMode } from "./install-mode.js";
 import {
   type ProviderConfig,
   readDeepSeekKeyPlain,
-  readMiniMaxKeyPlain,
-  readMiniMaxPlanKeyPlain,
   readProviderConfig,
 } from "./key-store.js";
-import { runsWhenOpened } from "./open-guard.js";
-import {
-  readWorkspaceBytesBounded,
-  readWorkspaceFileBounded,
-  resolveInsideWorkspace,
-} from "./read-workspace-file.js";
+import { shrinkPictureWithNativeImage } from "./picture-shrink.js";
 import { createSessionActivation } from "./session-activation.js";
-import { createExportSaver } from "./session-export.js";
+import {
+  isSafeSessionId,
+  recordPage,
+  recordWindowFor,
+  registerSessionListHandlers,
+  sanitizeCreateOpts,
+} from "./session-list-ipc.js";
 import {
   attentionSettingsOf,
   registerSettingsHandlers,
   type SettingsHooks,
 } from "./settings-ipc.js";
 import { TRAY_SESSION_ROWS } from "./tray-menu.js";
-import { createFallbackFetch } from "./tts/fallback-fetch.js";
-import {
-  createMiniMaxSynthesizer,
-  type MiniMaxSynthesizer,
-} from "./tts/minimax-synthesizer.js";
-import {
-  createMiniMaxVoiceService,
-  type MiniMaxVoiceService,
-} from "./tts/minimax-voice.js";
-import { createSwitchingSynthesizer } from "./tts/switching-synthesizer.js";
-import {
-  createTtsSynthesizer,
-  resolveSherpaEntry,
-  type TtsSynthesizer,
-} from "./tts/synthesizer.js";
-import {
-  resolveTtsModelRoots,
-  resolveVoiceCloneReference,
-  TTS_BUNDLE_ID,
-  TTS_EFFECT,
-  voiceModelStoreRoot,
-} from "./tts/tts-path.js";
-import {
-  TTS_ARCHIVE_BYTES,
-  TTS_ARCHIVE_SHA256,
-  TTS_ARCHIVE_URL,
-  TTS_ARCHIVE_URL_ENV,
-  TTS_BUNDLE_BYTES,
-} from "./tts/tts-release.js";
-import {
-  createVoiceModelService,
-  type VoiceModelService,
-} from "./tts/voice-model.js";
 import { resolveVoiceRoot } from "./voice-path.js";
-import { listWorkspaceFiles } from "./workspace-files.js";
+import { createVoiceStack } from "./voice-stack.js";
+import {
+  registerWorkspaceReadHandlers,
+  sanitizeLogQuery,
+} from "./workspace-read-ipc.js";
+
+// Tested through this module (session-service.test.ts); each lives with
+// the handlers it guards.
+export {
+  isSafeSessionId,
+  recordPage,
+  recordWindowFor,
+  sanitizeCreateOpts,
+  sanitizeLogQuery,
+};
 
 type Send = (channel: string, payload: unknown) => void;
-
-/**
- * The history tab's query as the IPC door accepts it (ADR 0059 §6):
- * integer paging, a branch-shaped `ref` (the same rule the reader
- * applies, so a refused shape never reaches a spawn), a bounded `query`.
- * Null for anything else. Exported for tests.
- */
-export function sanitizeLogQuery(raw: unknown): LogQuery | null {
-  if (typeof raw !== "object" || raw === null) return null;
-  const r = raw as Record<string, unknown>;
-  const skip = r.skip;
-  const limit = r.limit;
-  if (
-    typeof skip !== "number" ||
-    !Number.isInteger(skip) ||
-    skip < 0 ||
-    typeof limit !== "number" ||
-    !Number.isInteger(limit) ||
-    limit <= 0 ||
-    limit > MAX_LOG_LIMIT
-  ) {
-    return null;
-  }
-  const out: { skip: number; limit: number; ref?: string; query?: string } = {
-    skip,
-    limit,
-  };
-  if (r.ref !== undefined) {
-    if (typeof r.ref !== "string" || !isSafeRefName(r.ref)) return null;
-    out.ref = r.ref;
-  }
-  if (r.query !== undefined) {
-    if (typeof r.query !== "string") return null;
-    const q = r.query.trim();
-    if (q.length > MAX_LOG_QUERY_CHARS) return null;
-    if (q.length > 0) out.query = q;
-  }
-  return out;
-}
 
 /** Walk up from `start` to the nearest ancestor containing a `.git`
  *  marker (file or dir) — the canonical project-root indicator. Returns
@@ -319,11 +240,6 @@ export async function copyLegacyMcpConfig(
   await mkdir(dirname(globalPath), { recursive: true });
   await copyFile(legacyPath, globalPath, fsConstants.COPYFILE_EXCL);
 }
-
-/** How many sessions the sidebar listing returns (audit BL11). Newest-first,
- *  so this is a recency window, not a truncation the user notices — search
- *  still reaches every transcript on disk. */
-const SIDEBAR_LIST_LIMIT = 200;
 
 /** Per-provider default base URL + model names (GUI). The actor runs in
  *  DeepSeek completion mode regardless (no other provider exposes a raw
@@ -493,68 +409,6 @@ export async function buildConfig(
       ? settings.compaction.level
       : "standard",
   };
-}
-
-/** A page of older blocks, for `session:recordSlice`: from what the chat was
- *  sent, stamps included. Exported for testing. */
-export function recordPage(
-  s: Session,
-  before: number,
-  count: number,
-): { readonly start: number; readonly blocks: Session["record"] } {
-  const record = s.shownRecord ?? s.record;
-  const end = Math.min(before, record.length);
-  const start = pageStart(record, count, end);
-  return { start, blocks: record.slice(start, end) };
-}
-
-/**
- * A window of the record that is not a page of older blocks, for
- * `session:recordWindow` (owner 2026-11-12): what a jump brings, or a page
- * of later blocks for a chat that shows a window of history. From what the
- * chat was sent, like `recordPage`. `req` crossed an IPC boundary: anything
- * that is not one of the two requests, or names no block of this record, is
- * answered with nothing. Exported for testing.
- */
-export function recordWindowFor(
-  s: Session,
-  req: unknown,
-): { readonly start: number; readonly blocks: Session["record"] } {
-  const none = { start: 0, blocks: [] };
-  if (typeof req !== "object" || req === null) return none;
-  const r = req as Record<string, unknown>;
-  const record = s.shownRecord ?? s.record;
-  if (r.kind === "later") {
-    const after = r.after;
-    const count = r.count;
-    if (
-      typeof after !== "number" ||
-      typeof count !== "number" ||
-      !Number.isInteger(after) ||
-      !Number.isInteger(count) ||
-      after < 0 ||
-      after >= record.length ||
-      count <= 0
-    ) {
-      return none;
-    }
-    const end = pageEnd(record, Math.min(count, RECORD_WINDOW_WEIGHT), after);
-    return { start: after, blocks: record.slice(after, end) };
-  }
-  if (r.kind === "jump") {
-    const { start, end, to } = r;
-    if (
-      typeof start !== "number" ||
-      typeof end !== "number" ||
-      typeof to !== "number"
-    ) {
-      return none;
-    }
-    const range = jumpRange(record, { start, end }, to);
-    if (range === null) return none;
-    return { start: range.start, blocks: record.slice(range.start, range.end) };
-  }
-  return none;
 }
 
 /** The `session:reset` payload for a session. Exported for testing. */
@@ -736,48 +590,6 @@ export function pickLatest(
   );
 }
 
-/** Session ids are host-minted UUIDs the renderer only echoes back, but they
- *  feed path joins (`<transcriptDir>/<id>.jsonl`, managed workspace dirs) on
- *  the other side of the IPC boundary — a compromised renderer must not turn
- *  them into a traversal (audit 2026-07-13 T1.2). Charset allowlist rather
- *  than a strict UUID shape so any legacy transcript stem keeps opening;
- *  every separator/drive/dot shape is rejected. Exported for testing. */
-export function isSafeSessionId(id: unknown): id is string {
-  return typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id);
-}
-
-/** IPC-boundary validation for CMD.create (audit 2026-07-13 T1.2): the
- *  renderer only ever sends `{}`, but `backendWorkspace` roots the silent
- *  板砖 backend and `workspaceRoot` roots the session — an unchecked
- *  override would bypass the D4 guard CMD.setWorkspace enforces via
- *  validateWorkspaceRoot. Returns the validated (resolved) opts, or null
- *  when a supplied override fails validation. Exported for testing. */
-export function sanitizeCreateOpts(
-  opts: unknown,
-  home: string,
-): { workspaceRoot?: string; backendWorkspace?: string } | null {
-  if (opts === undefined || opts === null) return {};
-  if (typeof opts !== "object") return null;
-  const { workspaceRoot, backendWorkspace } = opts as {
-    workspaceRoot?: unknown;
-    backendWorkspace?: unknown;
-  };
-  const out: { workspaceRoot?: string; backendWorkspace?: string } = {};
-  if (workspaceRoot !== undefined) {
-    if (typeof workspaceRoot !== "string") return null;
-    const r = validateWorkspaceRoot(workspaceRoot, { home });
-    if (!r.ok) return null;
-    out.workspaceRoot = r.resolved;
-  }
-  if (backendWorkspace !== undefined) {
-    if (typeof backendWorkspace !== "string") return null;
-    const r = validateWorkspaceRoot(backendWorkspace, { home });
-    if (!r.ok) return null;
-    out.backendWorkspace = r.resolved;
-  }
-  return out;
-}
-
 export interface SessionService {
   start(): Promise<void>;
   dispose(): Promise<void>;
@@ -826,52 +638,13 @@ export function createSessionService(
    *  restart note compares against it); undefined before bootstrap. */
   let dreamRunning: boolean | undefined;
   let handlersRegistered = false;
-  // Herta's synthesized voice (ADR 0042). Built once at bootstrap and shared
-  // by every session; the enable flag is cached here so `available()` — read
-  // at every speech stream's start — never touches disk, and the Settings
-  // toggle applies to the very next reply.
-  let synthesizer: TtsSynthesizer | null = null;
-  let realtimeVoiceEnabled = true;
-  // The model as a download (ADR 0061): built beside the synthesizer, it
-  // owns the bundle directory under userData and tells the synthesizer to
-  // re-probe when a download lands or the bundle is removed.
-  let voiceModel: VoiceModelService | null = null;
-  // The cloud voice (ADR 0062): which engine speaks (cached from settings,
-  // read at every stream's start), the MiniMax synthesizer and the clone it
-  // uses. The key itself stays in the secure store and is read per call.
-  let voiceEngine: VoiceEngine = "local";
-  let minimaxSynth: MiniMaxSynthesizer | null = null;
-  let minimaxVoice: MiniMaxVoiceService | null = null;
-  // The cloud voice's network path (ADR 0062 §1.4, amended): Chromium's
-  // proxy-aware `net.fetch` first — the same stack the DeepSeek calls use —
-  // and Node's `fetch` only when Chromium could not connect at all. On the
-  // owner's second machine Chromium reached DeepSeek but failed the TLS
-  // handshake to both MiniMax hosts; a second stack is the only lever the
-  // app has there. Called after `whenReady` only (the handlers and the
-  // services are wired inside `start`).
-  const minimaxFetch = createFallbackFetch(
-    [(url, init) => net.fetch(url, init), (url, init) => fetch(url, init)],
-    (line) => console.log(line),
-  );
-  /** Either MiniMax key is enough to try for a voice: the pay-as-you-go
-   *  one clones, the plan one can adopt (ADR 0062 §1.8). */
-  const anyMiniMaxKey = (): boolean =>
-    readMiniMaxKeyPlain() !== null || readMiniMaxPlanKeyPlain() !== null;
-  // The synthesizer's refusal, blamed on the key that spoke: the plan key
-  // when set (speech prefers it), else the API key. The synthesizer forgets
-  // a refusal when its key changes, so the key in use now is the one it was
-  // answered for.
-  const minimaxRefusal = (): MiniMaxRefusalState | null => {
-    const reason = minimaxSynth?.status().refusal ?? null;
-    if (reason === null) return null;
-    return {
-      reason,
-      key: readMiniMaxPlanKeyPlain() !== null ? "plan" : "api",
-    };
-  };
   const send: Send = (ch, payload) => {
     if (!wc.isDestroyed()) wc.send(ch, payload);
   };
+  // Herta's synthesized voice (voice-stack.ts): the local synthesizer, its
+  // model download and the cloud voice. Built once and shared by every
+  // session; `bootstrap` starts it.
+  const voice = createVoiceStack(send);
 
   // When the user is away from the window (ADR 0072 §1): notifications and
   // keep-awake for the active session. Both settings and the UI language are
@@ -912,7 +685,7 @@ export function createSessionService(
   });
 
   // Interaction language (slice 4): resolved FRESH here per activation (like
-  // getTheme reads per call) — stored choice, else follow the UI locale.
+  // the theme setting reads per call) — stored choice, else follow the UI locale.
   // Threaded into the host so the session builds its static prefix, openings,
   // driver, recap, and title in this language. On CREATE this is the session's
   // birth language and the host persists it into the header. On OPEN the host
@@ -1139,110 +912,20 @@ export function createSessionService(
       // throttle. Optional on the interface (GUI SessionImpl only).
       host?.activeSession?.maybePlayEasterEgg?.();
     });
-    // Bounded at the IPC boundary (audit BL11). Unbounded, every sidebar
-    // refresh ran a full synchronous listing — statSync, a 128KB read and a
-    // sidecar open PER session — on the Electron main thread, and then handed
-    // the renderer one DOM row per session ever created, with no windowing.
-    // One number bounds both the main-thread scan and the row count; the
-    // dream trigger's own internal listSessions() calls are untouched, since
-    // they genuinely need every session.
-    handle(
-      CMD.list,
-      () => host?.listSessions({ limit: SIDEBAR_LIST_LIMIT }) ?? [],
-    );
-    // Transcript content search (sidebar). Bounded + best-effort in the
-    // host; the renderer debounces keystrokes. Async since 2026-09-03: the
-    // scan reads off the event loop chunk by chunk (a 50 MB transcript set
-    // used to hold this thread ~0.5 s per keystroke), and a query that
-    // extends the previous one reads only its hits.
-    handle(CMD.search, (_e, query: string) =>
-      typeof query === "string" ? (host?.searchSessions(query) ?? []) : [],
-    );
-    // Long-session windowing: page OLDER record blocks into the renderer's
-    // window. `before` is the absolute index the renderer's window currently
-    // starts at; `count` is a weight (`@herta/core/record-window`), and the
-    // slice returns that much ending there, back to a message that opens a
-    // turn, with the absolute index it starts at.
-    // Session-bound like every stateful command; a mismatch (switch racing
-    // the invoke) returns an empty slice the store drops by its own staleness
-    // guard anyway.
-    handle(
-      CMD.recordSlice,
-      (_e, sessionId: string, before: number, count: number) => {
-        const active = host?.activeSession ?? null;
-        if (
-          active === null ||
-          active.sessionId !== sessionId ||
-          !Number.isInteger(before) ||
-          !Number.isInteger(count) ||
-          before <= 0 ||
-          count <= 0
-        ) {
-          return { start: 0, blocks: [] };
-        }
-        return recordPage(active, before, count);
-      },
-    );
-    // A jump's window or a page of later blocks (owner 2026-11-12): see
-    // `recordWindowFor`. Session-bound the same way.
-    handle(CMD.recordWindow, (_e, sessionId: string, req: unknown) => {
-      const active = host?.activeSession ?? null;
-      if (active === null || active.sessionId !== sessionId) {
-        return { start: 0, blocks: [] };
-      }
-      return recordWindowFor(active, req);
-    });
-    handle(CMD.open, async (_e, id: string) => {
-      // Id shape gate BEFORE the transcript-path join in the host (audit
-      // 2026-07-13 T1.2): a traversal id must never reach readSessionFile.
-      if (!isSafeSessionId(id)) return null;
-      const s = await openAndPoint(id);
-      if (s === null) return null;
-      if ("openError" in s) return s;
-      return snapshot(s);
-    });
-    handle(CMD.create, async (_e, opts) => {
-      const checked = sanitizeCreateOpts(opts, homedir());
-      if (checked === null) return null;
-      const s = await createAndPoint(checked);
-      return s !== null ? snapshot(s) : null;
-    });
-    handle(CMD.deleteSession, async (_e, id: string) => {
-      // Same id gate as CMD.open — deleteSession feeds rmSync path joins.
-      if (!isSafeSessionId(id)) return { ok: false, wasActive: false };
-      const result = await activation.deleteAndReconcile(id);
-      if (result.ok) {
+    // The sidebar's session commands and the record's paging
+    // (session-list-ipc.ts).
+    registerSessionListHandlers({
+      handle,
+      host: () => host,
+      activation,
+      snapshot,
+      // The window's page and dev servers for that session (ADR 0083).
+      onDeleted: (id) => {
         hooks.browser?.closeSession(id);
         hooks.servers?.closeSession(id);
-      }
-      return result;
+      },
+      win,
     });
-    // Rename and export (ADR 0072 §3), from the sidebar's session menu —
-    // any session, open or not. Same id gate: both join transcript paths.
-    handle(CMD.renameSession, async (_e, id: string, title: string) => {
-      if (!isSafeSessionId(id) || typeof title !== "string") {
-        return { ok: false };
-      }
-      return (await host?.renameSession?.(id, title)) ?? { ok: false };
-    });
-    handle(CMD.readSessionForExport, async (_e, id: string) => {
-      if (!isSafeSessionId(id)) return null;
-      return (await host?.readSessionForExport?.(id)) ?? null;
-    });
-    const saveExport = createExportSaver({
-      showSaveDialog: (opts) =>
-        dialog.showSaveDialog(win, {
-          defaultPath: opts.defaultPath,
-          filters: opts.filters.map((f) => ({
-            name: f.name,
-            extensions: [...f.extensions],
-          })),
-        }),
-      documentsDir: () => app.getPath("documents"),
-    });
-    handle(CMD.saveSessionExport, (_e, name: unknown, markdown: unknown) =>
-      saveExport(name, markdown),
-    );
     handle(CMD.resolveApproval, (_e, opts) =>
       host?.activeSession?.resolveApproval(opts),
     );
@@ -1310,276 +993,12 @@ export function createSessionService(
         homedir(),
       ),
     );
-    handle(CMD.pickAttachments, async () => {
-      const r = await dialog.showOpenDialog(win, {
-        properties: ["openFile", "multiSelections"],
-      });
-      return r.canceled || r.filePaths.length === 0 ? null : r.filePaths;
-    });
-    handle(
-      CMD.attachFiles,
-      async (_e, sessionId: string, paths: readonly string[]) => {
-        const s = host?.activeSession ?? null;
-        if (s === null || s.sessionId !== sessionId) {
-          return { ok: false as const, message: "no matching active session" };
-        }
-        if (s.attachFiles === undefined) {
-          return { ok: false as const, message: "attachments unavailable" };
-        }
-        // The pending row's hairline (2026-10-01): each file's pages and
-        // transcripts as they go, throttled per file, the last always sent.
-        const relay = createAttachProgressRelay((p) =>
-          send(EVT.attachProgress, { sessionId, ...p }),
-        );
-        let r: Awaited<ReturnType<typeof s.attachFiles>>;
-        try {
-          r = await s.attachFiles(paths, relay.push);
-        } finally {
-          relay.flush();
-        }
-        if (r.ok) return { ok: true as const };
-        // Each refusal gets its own words: "a turn is in progress" is a
-        // retry-in-a-moment, "too many files" is a do-something-different.
-        return {
-          ok: false as const,
-          message:
-            r.reason === "turn_in_progress"
-              ? "a turn is in progress"
-              : r.reason === "too_many"
-                ? "too many files at once"
-                : "no files",
-        };
-      },
-    );
-    handle(
-      CMD.stageImages,
-      async (
-        _e,
-        sessionId: string,
-        inputs: readonly {
-          readonly path?: string;
-          readonly bytes?: Uint8Array;
-          readonly name?: string;
-        }[],
-      ) => {
-        const s = host?.activeSession ?? null;
-        if (s === null || s.sessionId !== sessionId) {
-          return { ok: false as const, message: "no matching active session" };
-        }
-        if (s.stageImages === undefined) {
-          return { ok: false as const, message: "attachments unavailable" };
-        }
-        const r = await s.stageImages(inputs);
-        if (r.ok)
-          return { ok: true as const, staged: r.staged, rejected: r.rejected };
-        return {
-          ok: false as const,
-          message:
-            r.reason === "turn_in_progress"
-              ? "a turn is in progress"
-              : r.reason === "too_many_images"
-                ? "five images per message"
-                : "no files",
-        };
-      },
-    );
-    handle(CMD.unstageImage, async (_e, sessionId: string, id: string) => {
-      const s = host?.activeSession ?? null;
-      if (s === null || s.sessionId !== sessionId) return false;
-      return (await s.unstageImage?.(id)) ?? false;
-    });
-    // The file-viewer panel (ADR 0050): a bounded read jailed to the
-    // session's EFFECTIVE backend workspace — the tree the record's file
-    // names actually live in. Session-bound like every other command.
-    handle(
-      CMD.readWorkspaceFile,
-      async (_e, sessionId: string, path: string) => {
-        const s = host?.activeSession ?? null;
-        if (s === null || s.sessionId !== sessionId) {
-          return { ok: false as const, reason: "no_session" as const };
-        }
-        return readWorkspaceFileBounded(s.backendWorkspace, path);
-      },
-    );
-    // The composer's @-mention list (ADR 0072 §2): the files of the same
-    // workspace, listed asynchronously and bounded (workspace-files.ts).
-    handle(CMD.listWorkspaceFiles, async (_e, sessionId: string) => {
-      const s = host?.activeSession ?? null;
-      if (s === null || s.sessionId !== sessionId) return null;
-      return listWorkspaceFiles(s.backendWorkspace);
-    });
-    // The rich kinds' read (ADR 0054 §2): the whole file as bytes for the
-    // renderers that parse it themselves — same jail, 64 MB ceiling.
-    handle(
-      CMD.readWorkspaceBytes,
-      async (_e, sessionId: string, path: string) => {
-        const s = host?.activeSession ?? null;
-        if (s === null || s.sessionId !== sessionId) {
-          return { ok: false as const, reason: "no_session" as const };
-        }
-        return readWorkspaceBytesBounded(s.backendWorkspace, path);
-      },
-    );
-    // The viewer's commit tab (ADR 0059): one commit of the session's
-    // repository, read by the session against its effective workspace.
-    // The id is checked here too — a hex commit id and nothing else ever
-    // reaches a git argv (the session's reader checks again).
-    handle(
-      CMD.readWorkspaceCommit,
-      async (_e, sessionId: string, ref: string) => {
-        const s = host?.activeSession ?? null;
-        if (s === null || s.sessionId !== sessionId) {
-          return { ok: false as const, reason: "no_session" as const };
-        }
-        if (typeof ref !== "string" || !/^[0-9a-f]{4,64}$/.test(ref)) {
-          return { ok: false as const, reason: "not_found" as const };
-        }
-        const commit = (await s.describeCommit?.(ref)) ?? null;
-        if (isGitReadTimeout(commit)) {
-          return { ok: false as const, reason: "timeout" as const };
-        }
-        return commit === null
-          ? { ok: false as const, reason: "not_found" as const }
-          : { ok: true as const, commit };
-      },
-    );
-    // The viewer's diff tab (ADR 0059 §5): one path's working-tree change
-    // against HEAD. The SAME jail as the file reads decides the path —
-    // the session's reader diffs an untracked file against /dev/null, so
-    // an outside-resolving name must never reach it. A tracked file
-    // deleted from the tree has no inode and still has a diff: `missing`
-    // passes its in-workspace spelling through.
-    handle(
-      CMD.readWorkspaceDiff,
-      async (_e, sessionId: string, path: string) => {
-        const s = host?.activeSession ?? null;
-        if (s === null || s.sessionId !== sessionId) {
-          return { ok: false as const, reason: "no_session" as const };
-        }
-        const r = await resolveInsideWorkspace(s.backendWorkspace, path);
-        if (r.kind === "outside") {
-          return { ok: false as const, reason: "outside_workspace" as const };
-        }
-        const relative = r.kind === "ok" ? r.relative : r.relative;
-        if (relative === undefined || relative.length === 0) {
-          return { ok: false as const, reason: "not_found" as const };
-        }
-        const diff = (await s.describeWorkingDiff?.(relative)) ?? null;
-        if (isGitReadTimeout(diff)) {
-          return { ok: false as const, reason: "timeout" as const };
-        }
-        return diff === null
-          ? { ok: false as const, reason: "not_found" as const }
-          : { ok: true as const, diff };
-      },
-    );
-    // The viewer's log tab (ADR 0059 §6): a page of a ref's history,
-    // optionally filtered. Every field is checked at the door — paging
-    // numbers are integers, the ref has a branch's shape (the reader
-    // checks again and hands git `--end-of-options`), the query is a
-    // bounded string — and the reader bounds the limit again.
-    handle(
-      CMD.readWorkspaceLog,
-      async (_e, sessionId: string, raw: unknown) => {
-        const s = host?.activeSession ?? null;
-        if (s === null || s.sessionId !== sessionId) {
-          return { ok: false as const, reason: "no_session" as const };
-        }
-        const opts = sanitizeLogQuery(raw);
-        if (opts === null) {
-          return { ok: false as const, reason: "not_found" as const };
-        }
-        const page = (await s.describeLog?.(opts)) ?? null;
-        if (isGitReadTimeout(page)) {
-          return { ok: false as const, reason: "timeout" as const };
-        }
-        return page === null
-          ? { ok: false as const, reason: "not_found" as const }
-          : { ok: true as const, page };
-      },
-    );
-    // The history tab's read-only branch picker (ADR 0059 §6).
-    handle(CMD.readWorkspaceBranches, async (_e, sessionId: string) => {
-      const s = host?.activeSession ?? null;
-      if (s === null || s.sessionId !== sessionId) {
-        return { ok: false as const, reason: "no_session" as const };
-      }
-      const branches = (await s.describeBranches?.()) ?? null;
-      if (isGitReadTimeout(branches)) {
-        return { ok: false as const, reason: "timeout" as const };
-      }
-      return branches === null
-        ? { ok: false as const, reason: "not_found" as const }
-        : { ok: true as const, branches };
-    });
-    // A web page the session's record names (ADR 0080 §5): opened in the OS
-    // browser only when it appears in THIS session's web rows — the
-    // renderer is not trusted with an "open any URL" door.
-    handle(CMD.openWebPage, async (_e, sessionId: string, url: unknown) => {
-      const s = host?.activeSession ?? null;
-      if (s === null || s.sessionId !== sessionId) return false;
-      if (typeof url !== "string" || !isRecordedWebUrl(url, s.record))
-        return false;
-      await shell.openExternal(url);
-      return true;
-    });
-    // A file chip's 在资源管理器中显示 (ADR 0072 amendment 2026-10-20): the
-    // same jail as the viewer's 打开 — an outside-resolving name never
-    // reaches the shell.
-    handle(
-      CMD.revealWorkspaceFile,
-      async (_e, sessionId: string, path: string) => {
-        const s = host?.activeSession ?? null;
-        if (s === null || s.sessionId !== sessionId) return false;
-        const r = await resolveInsideWorkspace(s.backendWorkspace, path);
-        if (r.kind !== "ok") return false;
-        shell.showItemInFolder(r.abs);
-        return true;
-      },
-    );
-    // The viewer's 打开: hand the jailed path to the OS default app. The
-    // same resolution as the read — an outside-resolving name never
-    // reaches shell.openPath. Nor does a file the OS would RUN when opened
-    // (a program, a script, a shortcut): that one is shown in its folder
-    // instead, so a file 板砖 wrote is never one click from running with
-    // nothing asked (`open-guard.ts`, review 2026-11-10).
-    handle(
-      CMD.openWorkspaceFile,
-      async (_e, sessionId: string, path: string) => {
-        const s = host?.activeSession ?? null;
-        if (s === null || s.sessionId !== sessionId) return false;
-        const r = await resolveInsideWorkspace(s.backendWorkspace, path);
-        if (r.kind !== "ok") return false;
-        if (await runsWhenOpened(r.abs)) {
-          shell.showItemInFolder(r.abs);
-          return true;
-        }
-        return (await shell.openPath(r.abs)) === "";
-      },
-    );
-    handle(
-      CMD.removeAttachment,
-      async (_e, sessionId: string, path: string) => {
-        const s = host?.activeSession ?? null;
-        if (s === null || s.sessionId !== sessionId) {
-          return { ok: false as const, message: "no matching active session" };
-        }
-        if (s.removeAttachment === undefined) {
-          return { ok: false as const, message: "attachments unavailable" };
-        }
-        const r = await s.removeAttachment(path);
-        if (r.ok) return { ok: true as const };
-        return {
-          ok: false as const,
-          message:
-            r.reason === "turn_in_progress"
-              ? "a turn is in progress"
-              : r.reason === "in_use"
-                ? "file in use"
-                : "attachment not found",
-        };
-      },
-    );
+    // What the composer attaches: documents and staged pictures
+    // (attachment-ipc.ts).
+    registerAttachmentHandlers({ handle, host: () => host, send, win });
+    // The viewer's reads of the workspace and its doors to the OS
+    // (workspace-read-ipc.ts).
+    registerWorkspaceReadHandlers({ handle, host: () => host });
     handle(CMD.resetWorkspace, async (_e, sessionId: string) => {
       const s = host?.activeSession ?? null;
       if (s === null || s.sessionId !== sessionId) {
@@ -1611,58 +1030,41 @@ export function createSessionService(
       host: () => host,
       workspaceRoot: appWorkspaceRoot,
       dreamRunning: () => dreamRunning,
-      voice: {
-        get synthesizer() {
-          return synthesizer;
-        },
-        get voiceModel() {
-          return voiceModel;
-        },
-        get minimaxVoice() {
-          return minimaxVoice;
-        },
-        get engine() {
-          return voiceEngine;
-        },
-        set engine(next) {
-          voiceEngine = next;
-        },
-        get realtimeEnabled() {
-          return realtimeVoiceEnabled;
-        },
-        set realtimeEnabled(next) {
-          realtimeVoiceEnabled = next;
-        },
-        minimaxFetch,
-        anyMiniMaxKey,
-        minimaxRefusal,
-        stopSpeech: () => {
-          synthesizer?.stopWorker();
-          minimaxSynth?.cancelAll();
-        },
-      },
+      voice: voice.settings,
     });
     flow.register(handle);
   }
   registerHandlers();
 
-  async function start(): Promise<void> {
-    // Re-entrant: did-finish-load can fire again on renderer reload. If we're
-    // already bootstrapped, just re-sync the renderer with the active session
-    // (re-point forwarders + re-send reset).
-    if (host !== null) {
-      const active = host.activeSession;
+  // Re-entrant: did-finish-load can fire again on renderer reload. If we're
+  // already bootstrapped, just re-sync the renderer with the active session
+  // (re-point forwarders + re-send reset). One bootstrap at a time: a reload
+  // while the first still waits for PATH re-syncs after it (bootstrap-once).
+  const start = bootstrapOnce({
+    booted: () => host !== null,
+    bootstrap,
+    resync: () => {
+      const active = host?.activeSession ?? null;
       // Re-sync the reloaded renderer: re-point at the open session if any, else
       // restore the connect screen (the user reloaded while still disconnected).
       if (active !== null) activation.pointAt(active);
       else activation.pointNowhere();
-      return;
-    }
+    },
+  });
+
+  /** The first start's work: the host, its settings, the connect screen.
+   *  Never rejects: a failure is the error panel. */
+  async function bootstrap(): Promise<void> {
     // Wrap the WHOLE bootstrap: a missing key (buildConfig) OR a failed
     // createSessionHost/openSession must surface as the error panel via
     // session:reset, not a silent unhandled rejection that leaves the
     // renderer stuck on an empty workbench.
     try {
+      // Every child this service starts — the backend's shell, the
+      // repository probe, a dev server — inherits PATH at spawn, and none
+      // exists before this bootstrap. So it waits here for main's PATH
+      // recovery, which the window no longer waits for (review 2026-11-10).
+      await hooks.pathReady;
       // One-time migration from the hidden pre-layered GUI location to the
       // visible global configuration. Never silently copy, never overwrite a
       // new global config, and never remove the old file. Do this BEFORE
@@ -1722,133 +1124,28 @@ export function createSessionService(
       }
 
       const workspaceRoot = appWorkspaceRoot();
-      // Herta's synthesized voice (ADR 0042). Constructed here — before the
-      // host, so every session it creates carries it — but the utility
-      // process starts LAZILY on the first sentence, so an install that
-      // never speaks never pays the model load. The enable flag is seeded
-      // from the persisted setting; the Settings handler keeps it current.
-      realtimeVoiceEnabled =
+      // Herta's synthesized voice (voice-stack.ts). Started here — before the
+      // host, so every session it creates carries it. The enable flag is
+      // seeded from the persisted setting; the Settings handler keeps it
+      // current.
+      voice.settings.realtimeEnabled =
         (await readGlobalSettings(app.getPath("userData"))).realtimeVoice ??
         true;
       const userDataPath = app.getPath("userData");
-      synthesizer = createTtsSynthesizer({
-        // The downloaded copy first, the dev workspace's second (ADR 0061);
-        // a packaged app has only the first.
-        modelRoots: resolveTtsModelRoots({
-          userDataPath,
-          isPackaged: installMode().installed,
-          workspaceRoot,
-        }),
-        // electron.vite.config.ts emits the worker beside the main bundle;
-        // it is a plain .cjs on purpose — a native addon cannot be bundled.
-        workerPath: join(__dirname, "tts-worker.cjs"),
-        sherpaPath: resolveSherpaEntry({
-          isPackaged: installMode().installed,
-          resourcesPath: installMode().resourcesPath,
-          startDir: __dirname,
-        }),
-        enabled: () => realtimeVoiceEnabled,
-        // Not on this thread at launch: the probe stats every file the
-        // bundle's manifest lists (~50 ms, ADR 0068 §14).
-        probeInBackground: true,
-      });
-      {
-        // The model download (ADR 0061). The archive's location is pinned
-        // with its hash; a dev run may point it at a local server for the
-        // lab — NEVER a packaged build (the T1.3 rule the update feed and
-        // the DeepSeek base URL already follow).
-        const override = installMode().installed
-          ? undefined
-          : process.env[TTS_ARCHIVE_URL_ENV];
-        const synth = synthesizer;
-        voiceModel = createVoiceModelService({
-          root: voiceModelStoreRoot(userDataPath),
-          bundleId: TTS_BUNDLE_ID,
-          archive: {
-            url:
-              override !== undefined && override !== ""
-                ? override
-                : TTS_ARCHIVE_URL,
-            sha256: TTS_ARCHIVE_SHA256,
-            bytes: TTS_ARCHIVE_BYTES,
-            unpackedBytes: TTS_BUNDLE_BYTES,
-          },
-          // Electron's client: proxy-aware, and the session's certificate
-          // policy applies. The signal aborts the transfer on cancel.
-          fetch: (url, init) => net.fetch(url, { signal: init.signal }),
-          onChange: (state) => send(EVT.voiceModel, state),
-          // The worker holds the bundle's files open; stop it before the
-          // files go (it forks afresh on the next request if a bundle is
-          // still there).
-          beforeRemove: () => synth.stopWorker(),
-          afterChange: () => {
-            synth.refreshBundle();
-          },
-        });
-      }
-      // The cloud voice (ADR 0062) beside the local one, both behind one
-      // switching synthesizer the app-server sees. The engine and the clone
-      // record come from settings; the key from the secure store, per call.
+      voice.startLocal({ userDataPath, workspaceRoot });
+      // The cloud voice takes its engine and clone record from the stored
+      // settings; the same read seeds what the attention watcher and Flow
+      // read at every event.
       const startupSettings = await readGlobalSettings(userDataPath);
-      voiceEngine = startupSettings.voiceEngine ?? "local";
       attentionPrefs = attentionSettingsOf(startupSettings);
       uiLocale = resolveInitialLocale(
         startupSettings,
         osLocale(process.platform, app),
       );
-      const referencePath = resolveVoiceCloneReference({
-        isPackaged: installMode().installed,
-        resourcesPath: installMode().resourcesPath,
+      const speech = voice.startCloud({
+        userDataPath,
         workspaceRoot,
-      });
-      const fetchLike = minimaxFetch;
-      minimaxVoice = createMiniMaxVoiceService({
-        fetch: fetchLike,
-        key: readMiniMaxKeyPlain,
-        planKey: readMiniMaxPlanKeyPlain,
-        readReference: async () => {
-          try {
-            return new Uint8Array(await readFile(referencePath));
-          } catch {
-            return null;
-          }
-        },
-        initial: startupSettings.minimaxVoice ?? null,
-        save: async (record) => {
-          await updateGlobalSettings(userDataPath, (s) => ({
-            ...s,
-            minimaxVoice: record ?? undefined,
-          }));
-        },
-        onChange: (state) => send(EVT.voiceMinimax, state),
-      });
-      const voiceService = minimaxVoice;
-      // An install that chose the cloud and has a key but no clone yet (a
-      // reset, a settings file from before the clone existed): make it at
-      // start, unasked — the user never operates the clone.
-      if (
-        voiceEngine === "minimax" &&
-        anyMiniMaxKey() &&
-        voiceService.voice() === null
-      ) {
-        void voiceService.prepare();
-      }
-      minimaxSynth = createMiniMaxSynthesizer({
-        fetch: fetchLike,
-        // Speech goes through the plan when there is one (§1.8), else it is
-        // billed to the pay-as-you-go key.
-        key: () => readMiniMaxPlanKeyPlain() ?? readMiniMaxKeyPlain(),
-        voice: () => voiceService.voice(),
-        enabled: () => realtimeVoiceEnabled && voiceEngine === "minimax",
-        applyEffect: loadCommChannelEffect(),
-        onVoiceMissing: (id) => voiceService.markMissing(id),
-        onUsed: () => voiceService.stampUsed(),
-        onRefusal: () => send(EVT.voiceMinimaxSpeech, minimaxRefusal()),
-      });
-      const speech = createSwitchingSynthesizer({
-        engine: () => voiceEngine,
-        local: synthesizer,
-        minimax: minimaxSynth,
+        settings: startupSettings,
       });
       const config = await buildConfig(
         workspaceRoot,
@@ -1876,6 +1173,9 @@ export function createSessionService(
         // path needs Electron's `app`, so it is set here, not in the pure
         // `buildConfig`.
         usageLogPath: join(userDataPath, "usage.jsonl"),
+        // A large view_image picture goes smaller (ADR 0048 amendment
+        // 2026-11-20): Electron decodes it, so it is set here too.
+        shrinkPicture: shrinkPictureWithNativeImage,
       });
       // The PDF-picture switch (2026-10-01) before any session can attach;
       // Settings mirrors later changes to the host live.
@@ -1936,49 +1236,11 @@ export function createSessionService(
     await host?.closeActiveSession();
     host?.dispose();
     host = null;
-    // The voice worker is a CHILD PROCESS: left running it would outlive the
-    // window and hold ~200 MB of loaded model. Disposed after the sessions,
-    // so a turn still unwinding can finish its last synthesis request
-    // (which resolves null once the worker is gone — the reveal types it).
-    // A download in flight dies with the window (its partial file is
-    // discarded by the downloader itself); the service is rebuilt with the
-    // synthesizer on the next start.
-    voiceModel?.cancel();
-    voiceModel = null;
-    minimaxSynth?.dispose();
-    minimaxSynth = null;
-    minimaxVoice = null;
-    synthesizer?.dispose();
-    synthesizer = null;
-  }
-
-  /**
-   * The station-terminal treatment for the cloud voice, from the vendored
-   * `.cjs` emitted beside the main bundle (the worker requires the same file
-   * the same way). Absent — a dev tree before a build — the cloud voice
-   * plays dry rather than not at all.
-   */
-  function loadCommChannelEffect():
-    | ((samples: Float32Array, sampleRate: number) => Float32Array)
-    | undefined {
-    try {
-      const mod = createRequire(__filename)(
-        join(__dirname, "comm-channel-effect.cjs"),
-      ) as {
-        applyCommChannel: (
-          samples: Float32Array,
-          sampleRate: number,
-          options: { preset: string },
-        ) => Float32Array;
-      };
-      return (samples, sampleRate) =>
-        mod.applyCommChannel(samples, sampleRate, { preset: TTS_EFFECT });
-    } catch (err) {
-      console.warn(
-        `[herta-minimax] comm-channel effect unavailable, playing dry: ${String(err)}`,
-      );
-      return undefined;
-    }
+    // The voice worker is a CHILD PROCESS (voice-stack.ts). Disposed after
+    // the sessions, so a turn still unwinding can finish its last synthesis
+    // request (which resolves null once the worker is gone — the reveal
+    // types it).
+    voice.dispose();
   }
 
   return {
