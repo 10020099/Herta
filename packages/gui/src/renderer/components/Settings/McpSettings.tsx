@@ -9,6 +9,7 @@ import type {
   McpServerConfig,
   McpTransport,
 } from "../../ipc/bridge-types.js";
+import { Select } from "./Select.js";
 
 interface McpServerDraft {
   readonly id: number;
@@ -152,6 +153,7 @@ export function McpSettings(): JSX.Element {
   const [saveFailed, setSaveFailed] = useState(false);
   const [invalid, setInvalid] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [connectionStatus, setConnectionStatus] =
     useState<McpConnectionStatusMap>({});
@@ -159,6 +161,8 @@ export function McpSettings(): JSX.Element {
   useEffect(() => {
     if (!supported) return;
     let alive = true;
+    setLoading(true);
+    setLoadFailed(false);
     void bridge.getMcpConfig?.(scope).then(
       (config) => {
         if (!alive) return;
@@ -167,6 +171,7 @@ export function McpSettings(): JSX.Element {
             draftFromConfig(nextId.current++, name, entry),
           ),
         );
+        setDirty(false);
         setLoading(false);
       },
       () => {
@@ -198,10 +203,19 @@ export function McpSettings(): JSX.Element {
     };
   }, [bridge]);
 
+  const changeScope = (next: McpConfigScope): void => {
+    if (next === scope || loading || saving || dirty) return;
+    setLoading(true);
+    setLoadFailed(false);
+    setSaved(false);
+    setScope(next);
+  };
+
   const updateServer = (
     id: number,
     patch: Partial<Omit<McpServerDraft, "id">>,
   ): void => {
+    setDirty(true);
     setSaved(false);
     setInvalid(false);
     setSaveFailed(false);
@@ -213,6 +227,7 @@ export function McpSettings(): JSX.Element {
   };
 
   const addServer = (): void => {
+    setDirty(true);
     setSaved(false);
     setInvalid(false);
     const draft = emptyDraft(nextId.current++);
@@ -221,6 +236,7 @@ export function McpSettings(): JSX.Element {
   };
 
   const removeServer = (id: number): void => {
+    setDirty(true);
     setSaved(false);
     setInvalid(false);
     setExpandedServer((current) => (current === id ? null : current));
@@ -241,6 +257,7 @@ export function McpSettings(): JSX.Element {
     void bridge.setMcpConfig(config, scope).then(
       () => {
         setSaving(false);
+        setDirty(false);
         setSaved(true);
         // Saved configuration applies only to newly created sessions. Any
         // current status is for the old clients, so avoid implying it tested
@@ -267,19 +284,24 @@ export function McpSettings(): JSX.Element {
     <section className="mcp-settings" aria-busy={loading}>
       <p className="settings-intro">{t("mcp.intro")}</p>
       <p className="mcp-settings-note">{t("mcp.scopeNote")}</p>
+      {dirty && <p className="settings-note">{t("mcp.saveBeforeScope")}</p>}
       <fieldset className="mcp-scope-tabs">
         <legend className="sr-only">{t("mcp.scopeLabel")}</legend>
         <button
           className={`provider-tab${scope === "global" ? " is-active" : ""}`}
           type="button"
-          onClick={() => setScope("global")}
+          aria-pressed={scope === "global"}
+          disabled={dirty || loading || saving}
+          onClick={() => changeScope("global")}
         >
           {t("mcp.scopeGlobal")}
         </button>
         <button
           className={`provider-tab${scope === "project" ? " is-active" : ""}`}
           type="button"
-          onClick={() => setScope("project")}
+          aria-pressed={scope === "project"}
+          disabled={dirty || loading || saving}
+          onClick={() => changeScope("project")}
         >
           {t("mcp.scopeProject")}
         </button>
@@ -335,6 +357,7 @@ export function McpSettings(): JSX.Element {
                 <button
                   className="settings-key-delete"
                   type="button"
+                  disabled={saving}
                   onClick={() => removeServer(server.id)}
                   aria-label={t("mcp.removeAria").replace(
                     "{name}",
@@ -365,6 +388,7 @@ export function McpSettings(): JSX.Element {
                         }
                         placeholder={t("mcp.namePlaceholder")}
                         autoComplete="off"
+                        disabled={saving}
                       />
                     </div>
                     <div className="settings-field">
@@ -374,24 +398,24 @@ export function McpSettings(): JSX.Element {
                       >
                         {t("mcp.transport")}
                       </label>
-                      <select
+                      <Select<McpTransport>
                         id={`${prefix}-transport`}
-                        className="settings-field-select"
                         value={server.transport}
-                        onChange={(event) =>
-                          updateServer(server.id, {
-                            transport: event.target.value as McpTransport,
-                          })
+                        options={[
+                          { value: "stdio", label: t("mcp.transport.stdio") },
+                          {
+                            value: "streamable-http",
+                            label: t("mcp.transport.http"),
+                          },
+                          { value: "sse", label: t("mcp.transport.sse") },
+                        ]}
+                        onChange={(transport) =>
+                          updateServer(server.id, { transport })
                         }
-                      >
-                        <option value="stdio">
-                          {t("mcp.transport.stdio")}
-                        </option>
-                        <option value="streamable-http">
-                          {t("mcp.transport.http")}
-                        </option>
-                        <option value="sse">{t("mcp.transport.sse")}</option>
-                      </select>
+                        ariaLabel={t("mcp.transport")}
+                        disabled={saving}
+                        fullWidth
+                      />
                     </div>
                   </div>
 
@@ -416,6 +440,7 @@ export function McpSettings(): JSX.Element {
                           }
                           placeholder={t("mcp.commandPlaceholder")}
                           autoComplete="off"
+                          disabled={saving}
                         />
                       </div>
                       <div className="settings-field">
@@ -439,6 +464,7 @@ export function McpSettings(): JSX.Element {
                           }
                           placeholder={t("mcp.argsPlaceholder")}
                           rows={3}
+                          disabled={saving}
                         />
                       </div>
                       <div className="settings-field">
@@ -463,6 +489,7 @@ export function McpSettings(): JSX.Element {
                           placeholder={t("mcp.envPlaceholder")}
                           rows={3}
                           spellCheck={false}
+                          disabled={saving}
                         />
                       </div>
                     </>
@@ -485,6 +512,7 @@ export function McpSettings(): JSX.Element {
                           }
                           placeholder={t("mcp.urlPlaceholder")}
                           autoComplete="url"
+                          disabled={saving}
                         />
                       </div>
                       <div className="settings-field">
@@ -509,6 +537,7 @@ export function McpSettings(): JSX.Element {
                           placeholder={t("mcp.headersPlaceholder")}
                           rows={3}
                           spellCheck={false}
+                          disabled={saving}
                         />
                       </div>
                     </>
@@ -521,7 +550,12 @@ export function McpSettings(): JSX.Element {
 
       {!loading && !loadFailed && (
         <div className="mcp-actions">
-          <button className="settings-btn" type="button" onClick={addServer}>
+          <button
+            className="settings-btn"
+            type="button"
+            onClick={addServer}
+            disabled={saving}
+          >
             {t("mcp.add")}
           </button>
           <button

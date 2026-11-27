@@ -146,6 +146,7 @@ export function ProjectRulesSettings(): JSX.Element {
                 className="settings-key-save"
                 type="button"
                 onClick={createRule}
+                disabled={saving}
               >
                 {t("rules.add")}
               </button>
@@ -159,6 +160,7 @@ export function ProjectRulesSettings(): JSX.Element {
                     <button
                       className={`rules-file-item${file.name === selectedName ? " is-active" : ""}`}
                       type="button"
+                      disabled={saving}
                       onClick={() => {
                         setSelectedName(file.name);
                         setSaved(false);
@@ -200,6 +202,7 @@ export function ProjectRulesSettings(): JSX.Element {
                   onChange={(event) => updateContent(event.target.value)}
                   rows={12}
                   spellCheck={false}
+                  disabled={saving}
                 />
               </div>
               <div className="mcp-actions">

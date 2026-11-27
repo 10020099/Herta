@@ -23,6 +23,10 @@ export interface McpConnection {
 }
 
 const CLIENT_INFO = { name: "herta", version: "0.1.1" };
+/** A broken or unreachable server must not hang session creation indefinitely. */
+export const MCP_CONNECT_TIMEOUT_MS = 12_000;
+/** Remote tools can legitimately do work, but one must eventually yield. */
+export const MCP_TOOL_TIMEOUT_MS = 300_000;
 
 function requestOptions(
   headers: Record<string, string> | undefined,
@@ -59,27 +63,50 @@ export async function connectMcpServers(
   const tools: HertaTool[] = [];
   const connectionStatus: Record<string, McpConnectionStatus> = {};
   const disposeClient: Array<() => Promise<void>> = [];
+  const claimedToolNames = new Set<string>();
 
   for (const [serverName, config] of Object.entries(servers)) {
+    let transport:
+      | StdioClientTransport
+      | SSEClientTransport
+      | StreamableHTTPClientTransport
+      | null = null;
+    let client: Client | null = null;
     try {
-      const transport = createTransport(config);
-      const client = new Client(CLIENT_INFO);
-      await client.connect(transport);
-      const listed = await client.listTools();
+      transport = createTransport(config);
+      client = new Client(CLIENT_INFO);
+      await client.connect(transport, {
+        timeout: MCP_CONNECT_TIMEOUT_MS,
+        maxTotalTimeout: MCP_CONNECT_TIMEOUT_MS,
+      });
+      const listed = await client.listTools(undefined, {
+        timeout: MCP_CONNECT_TIMEOUT_MS,
+        maxTotalTimeout: MCP_CONNECT_TIMEOUT_MS,
+      });
       for (const tool of listed.tools) {
-        tools.push(new McpTool(client, serverName, tool));
+        const wrapped = new McpTool(client, serverName, tool);
+        if (claimedToolNames.has(wrapped.name)) {
+          console.warn(
+            `[herta] mcp server "${serverName}" returned duplicate tool name "${wrapped.name}"; keeping the first registration`,
+          );
+          continue;
+        }
+        claimedToolNames.add(wrapped.name);
+        tools.push(wrapped);
       }
       connectionStatus[serverName] = "connected";
+      const connectedClient = client;
+      const connectedTransport = transport;
       disposeClient.push(async () => {
         // Streamable HTTP servers may retain a session after the transport closes.
         // Ask them to release it first; a server may decline DELETE (405), which
         // the SDK treats as a valid no-op.
-        if (transport instanceof StreamableHTTPClientTransport) {
-          await transport.terminateSession().catch(() => {
+        if (connectedTransport instanceof StreamableHTTPClientTransport) {
+          await connectedTransport.terminateSession().catch(() => {
             /* close below remains mandatory */
           });
         }
-        await client.close();
+        await connectedClient.close();
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -87,6 +114,11 @@ export async function connectMcpServers(
         `[herta] mcp server "${serverName}" failed to connect: ${message}`,
       );
       connectionStatus[serverName] = "failed";
+      // A stdio transport may have spawned before initialize/listTools failed.
+      // Close both sides on partial setup so a bad server cannot leak a child
+      // process for the lifetime of the app.
+      await client?.close().catch(() => undefined);
+      await transport?.close().catch(() => undefined);
       // Best-effort: skip this server, keep the others.
     }
   }

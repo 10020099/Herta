@@ -28,6 +28,8 @@ export const zh = {
   "provider.type.anthropic": "Anthropic",
   "provider.type.openai-compat": "兼容 OpenAI 的第三方服务",
   "provider.intro": "API 密钥以加密形式存储在本机。",
+  "provider.applyNote":
+    "服务商、密钥和各服务商的模型配置将在重启黑塔后生效；当前会话继续使用原服务商。",
   "provider.active": "当前使用",
   "provider.noKey": "未设置密钥",
   "provider.connected": "已连接",
@@ -974,6 +976,7 @@ export const zh = {
   "mcp.scopeProject": "项目（当前工作区）",
   "mcp.scopeNote":
     "更改保存到 .herta/mcp.json；新建会话会使用新的配置，已打开的会话保持现有连接。",
+  "mcp.saveBeforeScope": "请先保存当前修改，再切换配置范围。",
   "mcp.unavailable": "当前运行环境尚未提供 MCP 配置接口。",
   "mcp.loading": "正在载入 MCP 配置…",
   "mcp.empty": "尚未配置 MCP 服务。添加一个服务即可让新会话使用它的工具。",

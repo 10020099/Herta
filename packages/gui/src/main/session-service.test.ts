@@ -14,6 +14,7 @@ import type { Session, SessionMetadata } from "@herta/app-server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CMD } from "../preload/channels.js";
 import {
+  apiKeyForProvider,
   buildConfig,
   copyLegacyMcpConfig,
   countsAsUserActivity,
@@ -275,6 +276,21 @@ describe("mainNavigationBlock (tray navigation guards — audit 2026-07-10)", ()
     expect(mainNavigationBlock(gatedBusy, "s-2")).toBe("gate-pending");
     // …and the same-session no-op stays "already-active" (no window flash).
     expect(mainNavigationBlock(activeBusy, "s-1")).toBe("already-active");
+  });
+});
+
+describe("provider API key selection", () => {
+  it("never sends the DeepSeek credential to another provider when its own key is missing", () => {
+    expect(apiKeyForProvider("deepseek", "deepseek-secret", null)).toBe(
+      "deepseek-secret",
+    );
+    expect(apiKeyForProvider("openai", "deepseek-secret", null)).toBe("");
+    expect(
+      apiKeyForProvider("anthropic", "deepseek-secret", {
+        type: "anthropic",
+        apiKey: "anthropic-secret",
+      }),
+    ).toBe("anthropic-secret");
   });
 });
 

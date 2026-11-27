@@ -35,6 +35,24 @@ describe("Select", () => {
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 
+  it("supports a label target and a full-width field trigger", () => {
+    renderWithLocale(
+      <Select
+        id="mcp-transport"
+        value="zh"
+        options={OPTIONS}
+        onChange={vi.fn()}
+        ariaLabel="Transport"
+        fullWidth
+      />,
+    );
+    const trigger = screen.getByLabelText("Transport");
+    expect(trigger).toHaveAttribute("id", "mcp-transport");
+    expect(trigger.closest(".settings-select-wrap")).toHaveClass(
+      "is-full-width",
+    );
+  });
+
   it("opens on click, marks the selected option, picks + closes on option click", () => {
     const onChange = renderSelect();
     fireEvent.click(screen.getByLabelText("Display language"));

@@ -7,6 +7,8 @@ import {
   effectiveModels,
   isBackendThinking,
   isModelChoice,
+  isProviderType,
+  isThinkingEffort,
   normalizeModelChoice,
   readAppSettings,
   writeAppSettings,
@@ -21,6 +23,14 @@ describe("app-settings", () => {
     dir = mkdtempSync(join(tmpdir(), "herta-settings-"));
     return dir;
   };
+
+  it("narrows provider and reasoning values read from IPC or settings JSON", () => {
+    expect(isProviderType("anthropic")).toBe(true);
+    expect(isProviderType("../../openai")).toBe(false);
+    expect(isProviderType({})).toBe(false);
+    expect(isThinkingEffort("xhigh")).toBe(true);
+    expect(isThinkingEffort("exec")).toBe(false);
+  });
 
   it("returns {} for a missing file", async () => {
     expect(await readAppSettings(mk())).toEqual({});
@@ -39,6 +49,15 @@ describe("app-settings", () => {
     expect(dreamEnabled(await readAppSettings(ws))).toBe(false);
     await writeAppSettings(ws, { dream: { enabled: true } });
     expect(dreamEnabled(await readAppSettings(ws))).toBe(true);
+  });
+
+  it("drops an invalid active provider but preserves other settings", async () => {
+    const ws = mk();
+    await writeAppSettings(ws, {
+      activeProvider: "../../openai" as never,
+      dream: { enabled: true },
+    });
+    expect(await readAppSettings(ws)).toEqual({ dream: { enabled: true } });
   });
 
   it("write then read round-trips", async () => {

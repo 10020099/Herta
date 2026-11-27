@@ -31,6 +31,8 @@ export const en = {
   "provider.type.anthropic": "Anthropic",
   "provider.type.openai-compat": "OpenAI-compatible Third-party",
   "provider.intro": "API keys are stored encrypted on this machine.",
+  "provider.applyNote":
+    "Provider, key, and per-provider model settings take effect after restarting Herta. The current session keeps its existing provider.",
   "provider.active": "Active",
   "provider.noKey": "No key set",
   "provider.connected": "Connected",
@@ -994,6 +996,8 @@ export const en = {
   "mcp.scopeProject": "Project (current workspace)",
   "mcp.scopeNote":
     "Changes are saved in .herta/mcp.json. New sessions use the updated configuration; open sessions keep their existing connections.",
+  "mcp.saveBeforeScope":
+    "Save the current edits before switching configuration scope.",
   "mcp.unavailable":
     "This runtime does not provide the MCP configuration interface yet.",
   "mcp.loading": "Loading MCP configuration…",

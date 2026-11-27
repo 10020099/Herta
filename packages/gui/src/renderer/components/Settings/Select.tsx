@@ -8,11 +8,15 @@ export interface SelectOption<V extends string> {
 }
 
 export interface SelectProps<V extends string> {
+  /** Optional DOM id so a visible `<label htmlFor>` can target the trigger. */
+  readonly id?: string;
   readonly value: V;
   readonly options: readonly SelectOption<V>[];
   readonly onChange: (value: V) => void;
   readonly ariaLabel: string;
   readonly disabled?: boolean;
+  /** Stretch the trigger to fill its field (for example MCP transport). */
+  readonly fullWidth?: boolean;
   /** Long lists can participate in document flow instead of covering fields below. */
   readonly menuLayout?: "popover" | "inline";
 }
@@ -125,10 +129,11 @@ export function Select<V extends string>(props: SelectProps<V>): JSX.Element {
     <div
       className={`settings-select-wrap${
         props.menuLayout === "inline" ? " is-inline" : ""
-      }`}
+      }${props.fullWidth ? " is-full-width" : ""}`}
       ref={rootRef}
     >
       <button
+        id={props.id}
         type="button"
         className={`settings-select-trigger${open ? " is-open" : ""}`}
         aria-label={props.ariaLabel}

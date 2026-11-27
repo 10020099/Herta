@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hertaHomeDir, projectHertaDir } from "./config-scope.js";
 
@@ -39,6 +39,11 @@ function ruleFileOrder(a: string, b: string): number {
 
 function ruleNames(directory: string): string[] {
   try {
+    // A repository can contain a symlink named `.herta` pointing outside the
+    // workspace. Never read external user files into prompts through it.
+    const directoryStat = lstatSync(directory);
+    if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory())
+      return [];
     return readdirSync(directory, { withFileTypes: true })
       .filter((entry) => entry.isFile() && isProjectRuleFileName(entry.name))
       .map((entry) => entry.name)

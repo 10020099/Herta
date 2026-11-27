@@ -53,7 +53,11 @@ export class McpTool implements HertaTool {
               : {},
         },
         undefined,
-        { signal: ctx.signal },
+        {
+          signal: ctx.signal,
+          timeout: 30_000,
+          maxTotalTimeout: 300_000,
+        },
       );
       const content = (result.content ?? []) as Array<{
         type: string;

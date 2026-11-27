@@ -1,7 +1,41 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { ProviderType, ThinkingEffort } from "@herta/app-server";
 import { writeFileAtomic } from "@herta/core";
+
+const PROVIDER_TYPES = [
+  "deepseek",
+  "openai",
+  "anthropic",
+  "openai-compat",
+] as const satisfies readonly ProviderType[];
+
+/** Narrow provider values read from hand-editable settings and IPC payloads. */
+export function isProviderType(value: unknown): value is ProviderType {
+  return (
+    typeof value === "string" &&
+    (PROVIDER_TYPES as readonly string[]).includes(value)
+  );
+}
+
+const THINKING_EFFORTS: readonly ThinkingEffort[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "off",
+];
+
+export function isThinkingEffort(value: unknown): value is ThinkingEffort {
+  return (
+    typeof value === "string" &&
+    (THINKING_EFFORTS as readonly string[]).includes(value)
+  );
+}
 
 /**
  * User app settings, persisted to `<workspaceRoot>/.herta/settings.json`
@@ -110,8 +144,8 @@ export interface AppSettings {
   readonly compaction?: {
     readonly level?: CompactionLevelChoice;
   };
-  /** Active provider type. Default "deepseek". */
-  readonly activeProvider?: string;
+  /** Active provider type. Invalid hand-edited values fall back to DeepSeek. */
+  readonly activeProvider?: ProviderType;
 }
 
 /**
@@ -198,7 +232,17 @@ export async function readAppSettings(
     ) {
       return {};
     }
-    return parsed as AppSettings;
+    const settings = parsed as AppSettings;
+    if (
+      settings.activeProvider !== undefined &&
+      !isProviderType(settings.activeProvider)
+    ) {
+      const { activeProvider: _discard, ...safe } = settings as AppSettings & {
+        activeProvider?: unknown;
+      };
+      return safe;
+    }
+    return settings;
   } catch {
     return {};
   }
@@ -215,7 +259,17 @@ export function readAppSettingsSync(workspaceRoot: string): AppSettings {
     const raw = readFileSync(path, "utf-8");
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null) return {};
-    return parsed as AppSettings;
+    const settings = parsed as AppSettings;
+    if (
+      settings.activeProvider !== undefined &&
+      !isProviderType(settings.activeProvider)
+    ) {
+      const { activeProvider: _discard, ...safe } = settings as AppSettings & {
+        activeProvider?: unknown;
+      };
+      return safe;
+    }
+    return settings;
   } catch {
     return {};
   }

@@ -39,11 +39,28 @@ import { app, safeStorage } from "electron";
 /** Every secret this store owns: one per provider type, plus the voice keys. */
 export type SecretName = ProviderType | "minimax" | "minimax-plan";
 
+const SECRET_NAMES: readonly string[] = [
+  "deepseek",
+  "openai",
+  "anthropic",
+  "openai-compat",
+  "minimax",
+  "minimax-plan",
+];
+
+function assertSecretName(value: unknown): asserts value is SecretName {
+  if (typeof value !== "string" || !SECRET_NAMES.includes(value)) {
+    throw new TypeError("Unsupported secret name");
+  }
+}
+
 function encPath(name: SecretName): string {
+  assertSecretName(name);
   return join(app.getPath("userData"), `${name}-key.enc`);
 }
 
 function txtPath(name: SecretName): string {
+  assertSecretName(name);
   return join(app.getPath("userData"), `${name}-key.txt`);
 }
 
@@ -287,18 +304,123 @@ function configPath(): string {
 }
 
 /** Read the full providers config file. Returns default configs if none exists. */
+const PROVIDER_TYPES: readonly ProviderType[] = [
+  "deepseek",
+  "openai",
+  "anthropic",
+  "openai-compat",
+];
+const THINKING_EFFORTS: readonly ThinkingEffort[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "off",
+];
+const PROVIDER_MODEL_MAX_CHARS = 512;
+const PROVIDER_BASE_URL_MAX_CHARS = 2_048;
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function safeStoredString(
+  value: unknown,
+  maxChars: number,
+): string | undefined {
+  if (
+    typeof value !== "string" ||
+    value.length > maxChars ||
+    hasControlCharacters(value)
+  ) {
+    return undefined;
+  }
+  return value.trim();
+}
+
+function safeStoredBaseUrl(value: unknown): string | undefined {
+  const baseUrl = safeStoredString(value, PROVIDER_BASE_URL_MAX_CHARS);
+  if (baseUrl === undefined || baseUrl === "") return baseUrl;
+  try {
+    const url = new URL(baseUrl);
+    return (url.protocol === "http:" || url.protocol === "https:") &&
+      url.username.length === 0 &&
+      url.password.length === 0
+      ? baseUrl
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeStoredEffort(value: unknown): ThinkingEffort | undefined {
+  return typeof value === "string" &&
+    (THINKING_EFFORTS as readonly string[]).includes(value)
+    ? (value as ThinkingEffort)
+    : undefined;
+}
+
+/** Read only known, shape-checked, non-secret settings from providers.json. */
 function readConfigFile(): Record<string, ProviderConfig> {
   try {
-    if (existsSync(configPath())) {
-      return JSON.parse(readFileSync(configPath(), "utf-8")) as Record<
-        string,
-        ProviderConfig
-      >;
+    if (!existsSync(configPath())) return {};
+    const parsed: unknown = JSON.parse(readFileSync(configPath(), "utf-8"));
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      return {};
     }
+    const result: Record<string, ProviderConfig> = {};
+    for (const type of PROVIDER_TYPES) {
+      const raw = (parsed as Record<string, unknown>)[type];
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        continue;
+      }
+      const entry = raw as Record<string, unknown>;
+      const baseUrl = safeStoredBaseUrl(entry.baseUrl);
+      const actorModel = safeStoredString(
+        entry.actorModel,
+        PROVIDER_MODEL_MAX_CHARS,
+      );
+      const backendModel = safeStoredString(
+        entry.backendModel,
+        PROVIDER_MODEL_MAX_CHARS,
+      );
+      const routerModel = safeStoredString(
+        entry.routerModel,
+        PROVIDER_MODEL_MAX_CHARS,
+      );
+      const thinking = safeStoredEffort(entry.thinking);
+      const anthropicOutputEffort = safeStoredEffort(
+        entry.anthropicOutputEffort,
+      );
+      result[type] = {
+        type,
+        apiKey: "", // Never read credentials from providers.json.
+        ...(baseUrl !== undefined ? { baseUrl } : {}),
+        ...(actorModel !== undefined ? { actorModel } : {}),
+        ...(backendModel !== undefined ? { backendModel } : {}),
+        ...(routerModel !== undefined ? { routerModel } : {}),
+        ...(thinking !== undefined ? { thinking } : {}),
+        ...(anthropicOutputEffort !== undefined
+          ? { anthropicOutputEffort }
+          : {}),
+      };
+    }
+    return result;
   } catch {
     // Corrupt file — treat as empty.
+    return {};
   }
-  return {};
 }
 
 /** Write the full providers config file. The file carries no secrets, but it
@@ -359,9 +481,9 @@ export function readAllProviderConfigs(): Record<string, ProviderConfig> {
     const key = readSecretPlain(type);
     if (key !== null) {
       result[type] = {
+        ...configs[type],
         type,
         apiKey: key,
-        ...configs[type],
       };
     }
   }

@@ -19,9 +19,8 @@ describe("McpSettings", () => {
     fireEvent.change(getByLabelText("Service name"), {
       target: { value: "remote-tools" },
     });
-    fireEvent.change(getByLabelText("Transport"), {
-      target: { value: "streamable-http" },
-    });
+    fireEvent.click(getByRole("button", { name: "Transport" }));
+    fireEvent.click(getByRole("option", { name: "Remote Streamable HTTP" }));
     fireEvent.change(getByLabelText("Server URL"), {
       target: { value: "https://mcp.example.test/mcp" },
     });
@@ -51,6 +50,36 @@ describe("McpSettings", () => {
         "MCP configuration saved. Create a new session to use the updated services.",
       ),
     ).toBeTruthy();
+  });
+
+  it("keeps unsaved edits in the current scope until they are saved", async () => {
+    const mock = createMockHertaBridge();
+    const { getByRole, getByLabelText } = renderWithLocale(
+      <HertaBridgeProvider bridge={mock.bridge}>
+        <McpSettings />
+      </HertaBridgeProvider>,
+    );
+
+    await waitFor(() => expect(mock.calls.getMcpConfig).toBe(1));
+    fireEvent.click(getByRole("button", { name: "Add service" }));
+    fireEvent.change(getByLabelText("Service name"), {
+      target: { value: "local-tools" },
+    });
+    fireEvent.change(getByLabelText("Command"), {
+      target: { value: "node" },
+    });
+    const globalScope = getByRole("button", {
+      name: "Global (all workspaces)",
+    });
+    expect(globalScope).toBeDisabled();
+    fireEvent.click(globalScope);
+    expect(mock.calls.getMcpConfig).toBe(1);
+
+    fireEvent.click(getByRole("button", { name: "Save configuration" }));
+    await waitFor(() => expect(mock.calls.setMcpConfig).toHaveLength(1));
+    await waitFor(() => expect(globalScope).toBeEnabled());
+    fireEvent.click(globalScope);
+    await waitFor(() => expect(mock.calls.getMcpConfig).toBe(2));
   });
 
   it("does not save incomplete services and surfaces a local validation error", async () => {

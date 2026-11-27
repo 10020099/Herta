@@ -21,7 +21,7 @@
  * broken server never prevents a session from starting. Writes, on the other
  * hand, reject malformed data so the GUI cannot silently discard a server.
  */
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { hertaHomeDir, projectHertaDir } from "../config-scope.js";
@@ -83,6 +83,24 @@ export interface MergedMcpConfig extends McpConfig {
   readonly scopes: Readonly<Record<string, McpConfigScope>>;
   /** Project names that replaced equally named global definitions. */
   readonly overrides: readonly string[];
+}
+
+function isRealDirectory(path: string): boolean {
+  try {
+    const stat = lstatSync(path);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function isRealFile(path: string): boolean {
+  try {
+    const stat = lstatSync(path);
+    return stat.isFile() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
 
 function stringMap(value: unknown): Record<string, string> | undefined {
@@ -194,9 +212,11 @@ export function parseMcpConfig(value: unknown): McpConfig {
 /** Read one MCP configuration file. Missing or corrupt files mean no servers. */
 export function loadMcpConfig(workspaceRoot: string): McpConfig {
   try {
-    return parseMcpConfig(
-      JSON.parse(readFileSync(mcpConfigPath(workspaceRoot), "utf-8")),
-    );
+    const directory = projectHertaDir(workspaceRoot);
+    const path = mcpConfigPath(workspaceRoot);
+    if (!isRealDirectory(directory) || !isRealFile(path))
+      return { mcpServers: {} };
+    return parseMcpConfig(JSON.parse(readFileSync(path, "utf-8")));
   } catch {
     return { mcpServers: {} };
   }
@@ -210,9 +230,11 @@ export function loadGlobalMcpConfig(
   } = {},
 ): McpConfig {
   try {
-    return parseMcpConfig(
-      JSON.parse(readFileSync(globalMcpConfigPath(opts), "utf-8")),
-    );
+    const path = globalMcpConfigPath(opts);
+    if (!isRealDirectory(dirname(path)) || !isRealFile(path)) {
+      return { mcpServers: {} };
+    }
+    return parseMcpConfig(JSON.parse(readFileSync(path, "utf-8")));
   } catch {
     return { mcpServers: {} };
   }
@@ -285,7 +307,21 @@ async function writeMcpConfigAtPath(
     }
     normalized[name] = config;
   }
-  await mkdir(dirname(path), { recursive: true });
+  const directory = dirname(path);
+  await mkdir(directory, { recursive: true });
+  if (!isRealDirectory(directory)) {
+    throw new TypeError("MCP configuration directory must not be a symlink");
+  }
+  const existing = (() => {
+    try {
+      return lstatSync(path);
+    } catch {
+      return null;
+    }
+  })();
+  if (existing !== null && (existing.isSymbolicLink() || !existing.isFile())) {
+    throw new TypeError("MCP configuration must be a regular file");
+  }
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
   try {
     await writeFile(

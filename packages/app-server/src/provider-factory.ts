@@ -38,6 +38,8 @@ export interface ChatProviderFactoryOpts {
   readonly actorModel: string;
   readonly baseUrl?: string;
   readonly thinking?: ThinkingEffort;
+  /** Anthropic's separate output effort setting; ignored by other providers. */
+  readonly anthropicOutputEffort?: ThinkingEffort;
   readonly temperature?: number;
   readonly maxTokens?: number;
 }
@@ -47,6 +49,8 @@ export interface CompletionProviderFactoryOpts {
   readonly apiKey: ApiKey;
   readonly baseUrl?: string;
   readonly thinking?: ThinkingEffort;
+  /** Anthropic's separate output effort setting; ignored by other providers. */
+  readonly anthropicOutputEffort?: ThinkingEffort;
   readonly temperature?: number;
   readonly maxTokens?: number;
 }
@@ -127,7 +131,10 @@ export function createChatProvider(
       return anthropicProvider({
         apiKey: opts.apiKey,
         model: opts.model,
-        effort: anthropicEffort(opts.thinking),
+        effort:
+          opts.anthropicOutputEffort !== undefined
+            ? anthropicEffort(opts.anthropicOutputEffort)
+            : anthropicEffort(opts.thinking),
         ...(baseUrl ? { baseUrl } : {}),
         ...(opts.temperature !== undefined
           ? { temperature: opts.temperature }
@@ -178,7 +185,10 @@ export function createCompletionProvider(
     case "anthropic":
       return anthropicCompletionProvider({
         apiKey: opts.apiKey,
-        effort: anthropicEffort(opts.thinking),
+        effort:
+          opts.anthropicOutputEffort !== undefined
+            ? anthropicEffort(opts.anthropicOutputEffort)
+            : anthropicEffort(opts.thinking),
         ...(baseUrl ? { baseUrl } : {}),
         ...(opts.temperature !== undefined
           ? { temperature: opts.temperature }

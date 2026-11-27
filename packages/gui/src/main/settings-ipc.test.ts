@@ -181,6 +181,59 @@ describe("settings IPC — attention (ADR 0072 §1)", () => {
   });
 });
 
+describe("settings IPC — provider boundary validation", () => {
+  function setup() {
+    userData.dir = mkdtempSync(join(tmpdir(), "herta-provider-settings-"));
+    const handlers = new Map<string, Handler>();
+    registerSettingsHandlers({
+      handle: ((channel: string, fn: Handler) =>
+        handlers.set(channel, fn)) as never,
+      hooks: {},
+      host: () => null,
+      workspaceRoot: () => userData.dir,
+      voice: {
+        synthesizer: null,
+        voiceModel: null,
+        minimaxVoice: null,
+        engine: "local",
+        realtimeEnabled: false,
+        minimaxFetch: (async () => new Response("")) as never,
+        anyMiniMaxKey: () => false,
+        minimaxRefusal: () => null,
+        stopSpeech: () => {},
+      },
+    });
+    return handlers;
+  }
+
+  it("rejects malformed provider ids instead of persisting arbitrary settings values", async () => {
+    const handlers = setup();
+    await expect(
+      handlers.get(CMD.setActiveProvider)?.(null, "../../other"),
+    ).rejects.toThrow("Unsupported provider type");
+    expect(await handlers.get(CMD.getActiveProvider)?.(null)).toBe("deepseek");
+  });
+
+  it("rejects invalid effort, unknown config keys, and non-HTTP provider URLs at IPC", async () => {
+    const handlers = setup();
+    await expect(
+      handlers.get(CMD.setProviderKey)?.(null, "openai", "test-key", {
+        thinking: "execute" as never,
+      }),
+    ).rejects.toThrow("Invalid provider configuration");
+    await expect(
+      handlers.get(CMD.setProviderKey)?.(null, "openai", "test-key", {
+        baseUrl: "file:///etc/passwd",
+      }),
+    ).rejects.toThrow("Invalid provider configuration");
+    await expect(
+      handlers.get(CMD.updateProviderConfig)?.(null, "openai", {
+        apiKey: "smuggled",
+      }),
+    ).rejects.toThrow("Invalid provider configuration");
+  });
+});
+
 describe("settings IPC — models and effort apply live (ADR 0081)", () => {
   function setup(): {
     handlers: Map<string, Handler>;

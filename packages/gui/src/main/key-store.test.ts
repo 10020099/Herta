@@ -49,9 +49,11 @@ import {
   getDeepSeekKeyStatus,
   getMiniMaxKeyStatus,
   getMiniMaxPlanKeyStatus,
+  getProviderStatus,
   readDeepSeekKeyPlain,
   readMiniMaxKeyPlain,
   readMiniMaxPlanKeyPlain,
+  readProviderConfig,
   setDeepSeekKey,
   setMiniMaxKey,
   setMiniMaxPlanKey,
@@ -67,6 +69,35 @@ describe("key-store", () => {
   });
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("ignores malformed hand-edited provider config instead of passing unsafe values into adapters", () => {
+    writeFileSync(
+      join(state.userData, "providers.json"),
+      JSON.stringify({
+        openai: {
+          baseUrl: "file:///etc/passwd",
+          actorModel: "gpt-safe",
+          backendModel: "gpt-safe",
+          thinking: "exec rm -rf /",
+          anthropicOutputEffort: "max",
+          apiKey: "must-never-be-read-from-this-file",
+        },
+        injected: { apiKey: "ignored" },
+      }),
+      "utf-8",
+    );
+
+    expect(getProviderStatus("openai")).toMatchObject({
+      type: "openai",
+      set: false,
+      actorModel: "gpt-safe",
+      backendModel: "gpt-safe",
+      anthropicOutputEffort: "max",
+    });
+    expect(getProviderStatus("openai")).not.toHaveProperty("baseUrl");
+    expect(getProviderStatus("openai")).not.toHaveProperty("thinking");
+    expect(readProviderConfig("openai")).toBeNull();
   });
 
   it("round-trips: set → readPlain returns the key, status is masked (last4)", () => {

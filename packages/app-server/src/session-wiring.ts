@@ -753,6 +753,7 @@ export interface ActorStackOpts {
   readonly routerModel?: string;
   /** Unified reasoning effort for the actor + sidecars. */
   readonly thinking?: ThinkingEffort;
+  readonly anthropicOutputEffort?: ThinkingEffort;
   /** Supervisor toggle (default ON in both front-ends). */
   readonly supervisorEnabled: boolean;
   /** ADR 0065: the supervisor's corrected line stands in for the actor's
@@ -949,6 +950,9 @@ export async function createActorStack(
       apiKey: opts.apiKey,
       ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
       ...(opts.thinking !== undefined ? { thinking: opts.thinking } : {}),
+      ...(opts.anthropicOutputEffort !== undefined
+        ? { anthropicOutputEffort: opts.anthropicOutputEffort }
+        : {}),
     });
   const routerProvider =
     overrides.routerProvider ??
@@ -958,6 +962,9 @@ export async function createActorStack(
       model: routerModel,
       actorModel: routerModel,
       thinking: "off",
+      ...(opts.anthropicOutputEffort !== undefined
+        ? { anthropicOutputEffort: opts.anthropicOutputEffort }
+        : {}),
       ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
     });
   // Test seam preserved: with only a router override present, the
@@ -972,6 +979,9 @@ export async function createActorStack(
       model: routerModel,
       actorModel: routerModel,
       thinking: "high",
+      ...(opts.anthropicOutputEffort !== undefined
+        ? { anthropicOutputEffort: opts.anthropicOutputEffort }
+        : {}),
       ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
     });
 

@@ -1,4 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -39,6 +45,24 @@ describe("loadProjectRules", () => {
     expect(snapshot.text).not.toContain("ignore me");
     expect(snapshot.truncated).toBe(false);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "never reads rule files through a project .herta symlink",
+    () => {
+      const workspace = makeWorkspace();
+      const external = mkdtempSync(join(tmpdir(), "herta-rules-external-"));
+      workspaces.push(external);
+      writeFileSync(join(external, "rules.md"), "external secret", "utf-8");
+      rmSync(join(workspace, ".herta"), { recursive: true, force: true });
+      symlinkSync(external, join(workspace, ".herta"), "dir");
+
+      expect(loadProjectRules(workspace)).toEqual({
+        text: "",
+        files: [],
+        truncated: false,
+      });
+    },
+  );
 
   it("returns an empty prompt-ready snapshot when the workspace has no rules directory", () => {
     const workspace = mkdtempSync(join(tmpdir(), "herta-rules-empty-"));

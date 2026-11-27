@@ -75,6 +75,8 @@ import {
   dreamEnabled,
   isBackendThinking,
   isCompactionLevel,
+  isProviderType,
+  isThinkingEffort,
   normalizeModelChoice,
   readAppSettings,
 } from "./app-settings.js";
@@ -327,6 +329,15 @@ const SIDEBAR_LIST_LIMIT = 200;
  *  DeepSeek completion mode regardless (no other provider exposes a raw
  *  completion endpoint); for other providers the chat surfaces (板砖 &
  *  router) use these defaults until the user overrides them in Settings. */
+export function apiKeyForProvider(
+  provider: ProviderType,
+  deepseekKey: string,
+  config: ProviderConfig | null,
+): string {
+  if (config !== null) return config.apiKey;
+  return provider === "deepseek" ? deepseekKey : "";
+}
+
 const PROVIDER_DEFAULTS: Record<
   ProviderType,
   {
@@ -394,8 +405,11 @@ export async function buildConfig(
   const deepseekApiKey = secureKey?.trim() ?? "";
   // Read the active provider type from persisted settings, default deepseek.
   const appSettings = await readAppSettings(cwd);
-  const activeProvider: ProviderType = (appSettings.activeProvider ??
-    "deepseek") as ProviderType;
+  const activeProvider: ProviderType = isProviderType(
+    appSettings.activeProvider,
+  )
+    ? appSettings.activeProvider
+    : "deepseek";
   // Read the active provider's full config.
   const providerConfig: ProviderConfig | null =
     activeProvider === "deepseek"
@@ -406,6 +420,16 @@ export async function buildConfig(
   // this is the whole apply path; the trigger reads config.dream at bootstrap.
   const settings = await readAppSettings(cwd);
   const backendThinking = settings.backend?.thinking;
+  // Per-provider settings are persisted JSON, so validate before they reach
+  // provider adapters just like renderer IPC options.
+  const providerThinking = isThinkingEffort(providerConfig?.thinking)
+    ? providerConfig.thinking
+    : undefined;
+  const anthropicOutputEffort =
+    activeProvider === "anthropic" &&
+    isThinkingEffort(providerConfig?.anthropicOutputEffort)
+      ? providerConfig.anthropicOutputEffort
+      : "medium";
 
   // Resolve provider-specific defaults.
   const defaults = PROVIDER_DEFAULTS[activeProvider];
@@ -447,7 +471,10 @@ export async function buildConfig(
       // messages, openai-compat chat) happens in @herta/app-server's
       // provider-factory, keyed on `providers.type`.
       type: activeProvider,
-      apiKey: providerConfig?.apiKey ?? deepseekApiKey,
+      // Never fall back to the DeepSeek secret for another provider: a missing
+      // key must stay empty, not send a different vendor's credential to this
+      // provider's endpoint (security review, 2026-11-27).
+      apiKey: apiKeyForProvider(activeProvider, deepseekApiKey, providerConfig),
       actorModel,
       backendModel,
       routerModel,
@@ -456,7 +483,10 @@ export async function buildConfig(
     // Backend reasoning effort — supports all three major providers' "max" mode.
     // isBackendThinking guards a hand-edited settings.json: an off-enum value
     // falls back to the default instead of reaching the API.
-    thinking: isBackendThinking(backendThinking) ? backendThinking : "high",
+    thinking:
+      providerThinking ??
+      (isBackendThinking(backendThinking) ? backendThinking : "high"),
+    anthropicOutputEffort,
     // Five automatic-compaction strategies. Hand-edited / old settings fall
     // back to the balanced default: standard (600K of the 1M actor window).
     compactionLevel: isCompactionLevel(settings.compaction?.level)

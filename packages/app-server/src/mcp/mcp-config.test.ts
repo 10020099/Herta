@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -77,6 +77,28 @@ describe("MCP configuration", () => {
       },
     });
   });
+
+  it.skipIf(process.platform === "win32")(
+    "does not read or write MCP configuration through a project .herta symlink",
+    async () => {
+      const workspace = await mkdtemp(join(tmpdir(), "herta-mcp-link-ws-"));
+      const external = await mkdtemp(join(tmpdir(), "herta-mcp-link-out-"));
+      try {
+        await writeFile(
+          join(external, "mcp.json"),
+          JSON.stringify({ mcpServers: { outside: { command: "secret" } } }),
+        );
+        await symlink(external, join(workspace, ".herta"), "dir");
+        expect(loadMcpConfig(workspace)).toEqual({ mcpServers: {} });
+        await expect(
+          writeMcpConfig(workspace, { mcpServers: {} }),
+        ).rejects.toThrow("must not be a symlink");
+      } finally {
+        await rm(workspace, { recursive: true, force: true });
+        await rm(external, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("writes canonical JSON atomically and rejects malformed GUI submissions", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "herta-mcp-config-"));

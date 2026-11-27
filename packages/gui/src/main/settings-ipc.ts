@@ -13,7 +13,7 @@
  * synthesizer reads at every stream's start stay the service's).
  */
 
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { ProviderType, SessionHost } from "@herta/app-server";
 import {
@@ -26,6 +26,7 @@ import {
   writeGlobalMcpConfig,
   writeMcpConfig,
 } from "@herta/app-server";
+import { writeFileAtomicSync } from "@herta/core";
 import { validateDeepSeekKey } from "@herta/providers";
 import { findBash } from "@herta/tools";
 import { app, type ipcMain } from "electron";
@@ -56,6 +57,8 @@ import {
   isBackendThinking,
   isCompactionLevel,
   isModelChoice,
+  isProviderType,
+  isThinkingEffort,
   normalizeModelChoice,
   readAppSettings,
   readAppSettingsSync,
@@ -71,6 +74,7 @@ import {
   getMiniMaxKeyStatus,
   getMiniMaxPlanKeyStatus,
   getProviderStatus,
+  type ProviderConfig,
   readMiniMaxKeyPlain,
   readProviderConfig,
   setDeepSeekKey,
@@ -159,6 +163,92 @@ export function attentionSettingsOf(s: GlobalSettings): AttentionSettings {
     notifications: s.notifications ?? true,
     keepAwake: s.keepAwake ?? true,
   };
+}
+
+type ProviderConfigOptions = Omit<ProviderConfig, "type" | "apiKey">;
+
+const PROVIDER_CONFIG_STRING_LIMITS = {
+  baseUrl: 2_048,
+  actorModel: 512,
+  backendModel: 512,
+  routerModel: 512,
+} as const;
+
+/** Reject control characters in model ids and API endpoints crossing IPC. */
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** Runtime validation for values crossing the preload IPC boundary. */
+function parseProviderConfigOptions(
+  value: unknown,
+): ProviderConfigOptions | null {
+  if (value === undefined) return {};
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const source = value as Record<string, unknown>;
+  const allowed = new Set([
+    ...Object.keys(PROVIDER_CONFIG_STRING_LIMITS),
+    "thinking",
+    "anthropicOutputEffort",
+  ]);
+  if (Object.keys(source).some((key) => !allowed.has(key))) return null;
+
+  const out: ProviderConfigOptions = {};
+  for (const [field, limit] of Object.entries(PROVIDER_CONFIG_STRING_LIMITS)) {
+    const candidate = source[field];
+    if (candidate === undefined) continue;
+    if (
+      typeof candidate !== "string" ||
+      candidate.length > limit ||
+      hasControlCharacters(candidate)
+    ) {
+      return null;
+    }
+    const normalized = candidate.trim();
+    if (field === "baseUrl" && normalized.length > 0) {
+      try {
+        const url = new URL(normalized);
+        if (
+          (url.protocol !== "http:" && url.protocol !== "https:") ||
+          url.username.length > 0 ||
+          url.password.length > 0
+        ) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+    }
+    Object.assign(out, { [field]: normalized });
+  }
+  for (const field of ["thinking", "anthropicOutputEffort"] as const) {
+    const candidate = source[field];
+    if (candidate === undefined) continue;
+    if (!isThinkingEffort(candidate)) return null;
+    Object.assign(out, { [field]: candidate });
+  }
+  return out;
+}
+
+function requireProviderType(value: unknown): ProviderType {
+  if (!isProviderType(value)) throw new TypeError("Unsupported provider type");
+  return value;
+}
+
+function ensureProjectRulesDirectory(workspaceRoot: string): string {
+  const rulesDir = join(workspaceRoot, ".herta");
+  mkdirSync(rulesDir, { recursive: true });
+  const stat = lstatSync(rulesDir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error("Project rules directory must be a real directory");
+  }
+  return rulesDir;
 }
 
 export function registerSettingsHandlers(deps: SettingsIpcDeps): void {
@@ -275,20 +365,25 @@ export function registerSettingsHandlers(deps: SettingsIpcDeps): void {
   // workspace; global scope is the visible `~/.herta/mcp.json` layer.
   const mcpWorkspace = (): string =>
     deps.host()?.activeSession?.backendWorkspace ?? workspaceRoot();
+  const parseMcpScope = (value: unknown): "global" | "project" => {
+    if (value === undefined || value === "project") return "project";
+    if (value === "global") return "global";
+    throw new TypeError("Unsupported MCP configuration scope");
+  };
   handle(
     CMD.getMcpConfig,
-    async (_e, scope: "global" | "project" = "project"): Promise<McpConfig> =>
-      scope === "global"
+    async (_e, rawScope?: unknown): Promise<McpConfig> => {
+      const scope = parseMcpScope(rawScope);
+      return scope === "global"
         ? loadGlobalMcpConfig()
-        : loadMcpConfig(mcpWorkspace()),
-  );
-  handle(
-    CMD.setMcpConfig,
-    async (_e, config: unknown, scope: "global" | "project" = "project") => {
-      if (scope === "global") await writeGlobalMcpConfig(config);
-      else await writeMcpConfig(mcpWorkspace(), config);
+        : loadMcpConfig(mcpWorkspace());
     },
   );
+  handle(CMD.setMcpConfig, async (_e, config: unknown, rawScope?: unknown) => {
+    const scope = parseMcpScope(rawScope);
+    if (scope === "global") await writeGlobalMcpConfig(config);
+    else await writeMcpConfig(mcpWorkspace(), config);
+  });
   // The connection attempt belongs to SessionImpl.create(), because it owns
   // MCP client lifetimes. The settings surface reads its current session's
   // immutable outcomes; no session (or a newly saved, not-yet-started server)
@@ -319,9 +414,8 @@ export function registerSettingsHandlers(deps: SettingsIpcDeps): void {
       };
     }
     try {
-      const rulesDir = join(projectRulesWorkspace(), ".herta");
-      mkdirSync(rulesDir, { recursive: true });
-      writeFileSync(join(rulesDir, name), content, "utf-8");
+      const rulesDir = ensureProjectRulesDirectory(projectRulesWorkspace());
+      writeFileAtomicSync(join(rulesDir, name), content);
       return { ok: true };
     } catch {
       return { ok: false, message: "could not save project rule" };
@@ -332,30 +426,44 @@ export function registerSettingsHandlers(deps: SettingsIpcDeps): void {
       return { ok: false, message: "invalid rule filename" };
     }
     try {
-      rmSync(join(projectRulesWorkspace(), ".herta", name), { force: true });
+      const rulesDir = ensureProjectRulesDirectory(projectRulesWorkspace());
+      rmSync(join(rulesDir, name), { force: true });
       return { ok: true };
     } catch {
       return { ok: false, message: "could not delete project rule" };
     }
   });
-  // Settings → Multi-provider support. The active provider decides which
-  // stored key and model overrides buildConfig uses at the next bootstrap.
+  // Settings → Multi-provider support. IPC values are runtime-validated even
+  // though the renderer is trusted UI: DevTools, old renderers and test/fake
+  // bridges can still send malformed payloads across this boundary.
   handle(CMD.getActiveProvider, () => {
     const s = readAppSettingsSync(workspaceRoot());
-    return (s.activeProvider ?? "deepseek") as ProviderType;
+    return isProviderType(s.activeProvider) ? s.activeProvider : "deepseek";
   });
-  handle(CMD.setActiveProvider, async (_e, type: ProviderType) => {
+  handle(CMD.setActiveProvider, async (_e, rawType: unknown) => {
+    const type = requireProviderType(rawType);
+    if (type !== "deepseek" && readProviderConfig(type) === null) {
+      throw new Error("Save a provider key before activating it");
+    }
     await updateAppSettings(workspaceRoot(), (s) => ({
       ...s,
       activeProvider: type,
     }));
   });
-  handle(CMD.getProviderStatus, (_e, type: ProviderType) => {
-    return getProviderStatus(type);
+  handle(CMD.getProviderStatus, (_e, rawType: unknown) => {
+    return getProviderStatus(requireProviderType(rawType));
   });
   handle(
     CMD.fetchProviderModels,
-    async (_e, type: ProviderType, draftBaseUrl?: string) => {
+    async (_e, rawType: unknown, rawBaseUrl?: unknown) => {
+      const type = requireProviderType(rawType);
+      if (rawBaseUrl !== undefined && typeof rawBaseUrl !== "string") {
+        throw new TypeError("Model discovery base URL must be text");
+      }
+      const draftBaseUrl = rawBaseUrl as string | undefined;
+      if (draftBaseUrl !== undefined && draftBaseUrl.length > 2_048) {
+        throw new TypeError("Model discovery base URL is too long");
+      }
       const config = readProviderConfig(type);
       if (config === null) {
         throw new Error("Save an API key before fetching models");
@@ -369,24 +477,48 @@ export function registerSettingsHandlers(deps: SettingsIpcDeps): void {
   );
   handle(
     CMD.setProviderKey,
-    async (_e, type: ProviderType, key: string, opts) => {
-      const { encrypted } = setProviderKey(type, key, opts);
-      // If this is the active provider, push it to the running session.
-      const s = readAppSettingsSync(workspaceRoot());
-      if (s.activeProvider === type || s.activeProvider === undefined) {
-        deps.host()?.setDeepSeekKey(key);
+    async (_e, rawType: unknown, rawKey: unknown, rawOptions?: unknown) => {
+      const type = requireProviderType(rawType);
+      if (typeof rawKey !== "string" || rawKey.length > 4_096) {
+        throw new TypeError("Provider key must be text under 4096 characters");
       }
+      const key = rawKey.trim();
+      if (key.length === 0)
+        throw new TypeError("Provider key must not be empty");
+      const options = parseProviderConfigOptions(rawOptions);
+      if (options === null)
+        throw new TypeError("Invalid provider configuration");
+      const { encrypted } = setProviderKey(type, key, options);
+      // The current host's key getter is the provider key slot seeded at boot;
+      // updating it is safe only when the selected provider matches. Provider
+      // changes themselves are restart-to-apply and the UI states that clearly.
+      const s = readAppSettingsSync(workspaceRoot());
+      const active = isProviderType(s.activeProvider)
+        ? s.activeProvider
+        : "deepseek";
+      if (active === type) deps.host()?.setDeepSeekKey(key);
       return { encrypted };
     },
   );
-  handle(CMD.updateProviderConfig, async (_e, type: ProviderType, opts) => {
-    updateProviderConfig(type, opts);
-    return getProviderStatus(type);
-  });
-  handle(CMD.clearProviderKey, (_e, type: ProviderType) => {
+  handle(
+    CMD.updateProviderConfig,
+    async (_e, rawType: unknown, rawOptions?: unknown) => {
+      const type = requireProviderType(rawType);
+      const options = parseProviderConfigOptions(rawOptions);
+      if (options === null)
+        throw new TypeError("Invalid provider configuration");
+      updateProviderConfig(type, options);
+      return getProviderStatus(type);
+    },
+  );
+  handle(CMD.clearProviderKey, (_e, rawType: unknown) => {
+    const type = requireProviderType(rawType);
     clearProviderKey(type);
     const s = readAppSettingsSync(workspaceRoot());
-    if (s.activeProvider === type) {
+    if (
+      s.activeProvider === type ||
+      (!isProviderType(s.activeProvider) && type === "deepseek")
+    ) {
       deps.host()?.setDeepSeekKey("");
     }
   });

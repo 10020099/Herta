@@ -8496,8 +8496,19 @@ button.commit-view__path:hover {
   cursor: pointer;
   transition: all 120ms ease;
 }
-.provider-tab:hover { color: var(--ink, #111); background: var(--ink-a05, rgba(0,0,0,.05)); }
+.provider-tab:hover:not(:disabled) { color: var(--ink, #111); background: var(--ink-a05, rgba(0,0,0,.05)); }
 .provider-tab.is-active { color: var(--accent-deep, #4d86ff); border-color: var(--accent-deep, #4d86ff); background: rgba(77, 134, 255, .08); }
+.provider-tab:disabled { opacity: .5; cursor: not-allowed; }
+.provider-tab:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent-deep, #4d86ff) 55%, transparent); outline-offset: 2px; }
+.mcp-scope-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-inline-size: 0;
+  margin: 0 0 14px;
+  padding: 0;
+  border: 0;
+}
 .provider-tab.is-current { border-color: #1f7a3d; }
 .provider-tab-dot {
   width: 6px;
@@ -8546,21 +8557,6 @@ button.commit-view__path:hover {
 .settings-field-input:focus { border-color: var(--accent-deep, #4d86ff); }
 .settings-field-input:disabled { opacity: .55; cursor: not-allowed; }
 .settings-field-input::placeholder { color: var(--muted, #9ca3af); }
-.settings-field-select {
-  width: 100%;
-  padding: 7px 10px;
-  font-size: 13px;
-  font-family: inherit;
-  color: var(--ink, #111);
-  background: var(--panel, #fff);
-  border: 1px solid var(--line, #d1d5db);
-  border-radius: 6px;
-  outline: none;
-  cursor: pointer;
-  box-sizing: border-box;
-}
-.settings-field-select:focus { border-color: var(--accent-deep, #4d86ff); }
-.settings-field-select:disabled { opacity: .55; cursor: not-allowed; }
 /* ── No-key onboarding card (KeyPrompt) ─────────────────────────────── */
 .keyprompt-card {
   width: 380px;
@@ -8701,6 +8697,14 @@ button.commit-view__path:hover {
   position: relative;
   display: inline-flex;
 }
+.settings-select-wrap.is-full-width {
+  display: flex;
+  width: 100%;
+}
+.settings-select-wrap.is-full-width .settings-select-trigger {
+  justify-content: space-between;
+  width: 100%;
+}
 .settings-select-trigger {
   display: inline-flex;
   align-items: center;
@@ -8720,13 +8724,13 @@ button.commit-view__path:hover {
 }
 .settings-select-trigger:hover,
 .settings-select-trigger.is-open {
-  border-color: var(--accent, #2f7d92);
-  background: var(--glass-a82);
+  border-color: var(--accent-deep, #1f4fae);
+  background: color-mix(in srgb, var(--accent-blue, #2563eb) 6%, var(--panel-solid, #fff));
 }
 .settings-select-trigger:focus-visible {
   outline: none;
-  border-color: var(--accent, #2f7d92);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #2f7d92) 18%, transparent);
+  border-color: var(--accent-deep, #1f4fae);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-blue, #2563eb) 18%, transparent);
 }
 .settings-select__chevron {
   width: 11px;
@@ -8790,7 +8794,7 @@ button.commit-view__path:hover {
   flex: none;
   width: 13px;
   height: 13px;
-  color: var(--accent, #2f7d92);
+  color: var(--accent-blue, #2563eb);
 }
 @media (prefers-reduced-motion: reduce) {
   .settings-backdrop,

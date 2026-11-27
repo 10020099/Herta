@@ -104,7 +104,6 @@ import {
   backendUnavailableMessage,
   createActorStack,
   createBackendStack,
-  defaultDigestModel,
   defaultWebClient,
   digestModelFrom,
   prepareBackendStack,
@@ -2385,6 +2384,9 @@ export class SessionImpl implements Session {
           model: m.backendModel,
           actorModel: m.actorModel,
           ...(m.thinking !== undefined ? { thinking: m.thinking } : {}),
+          ...(config.anthropicOutputEffort !== undefined
+            ? { anthropicOutputEffort: config.anthropicOutputEffort }
+            : {}),
           ...baseUrl,
         });
         backendProviderKey = key;
@@ -2458,6 +2460,9 @@ export class SessionImpl implements Session {
                   model: config.providers.routerModel,
                   actorModel: config.providers.actorModel,
                   thinking: "off",
+                  ...(config.anthropicOutputEffort !== undefined
+                    ? { anthropicOutputEffort: config.anthropicOutputEffort }
+                    : {}),
                   temperature: 0.2,
                   maxTokens: 1024,
                   ...baseUrl,
@@ -2592,6 +2597,9 @@ export class SessionImpl implements Session {
       providerType: config.providers.type ?? "deepseek",
       routerModel: config.providers.routerModel,
       ...(config.thinking !== undefined ? { thinking: config.thinking } : {}),
+      ...(config.anthropicOutputEffort !== undefined
+        ? { anthropicOutputEffort: config.anthropicOutputEffort }
+        : {}),
       // Supervisor toggle is config-driven (default ON).
       supervisorEnabled: config.supervisor?.enabled ?? true,
       dream: config.dream,
@@ -2637,6 +2645,9 @@ export class SessionImpl implements Session {
             model: config.providers.routerModel,
             actorModel: config.providers.actorModel,
             thinking: "low",
+            ...(config.anthropicOutputEffort !== undefined
+              ? { anthropicOutputEffort: config.anthropicOutputEffort }
+              : {}),
             maxTokens: 1024,
             temperature: 0.3,
             ...baseUrl,

@@ -261,6 +261,7 @@ export function ProviderSettings(): JSX.Element {
   return (
     <>
       <p className="settings-intro">{t("provider.intro")}</p>
+      <p className="settings-note">{t("provider.applyNote")}</p>
 
       {/* Provider type selector tabs */}
       <div className="provider-tabs">
