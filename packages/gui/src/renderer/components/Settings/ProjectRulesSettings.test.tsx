@@ -20,6 +20,10 @@ describe("ProjectRulesSettings", () => {
     );
 
     await waitFor(() => expect(mock.calls.listProjectRules).toBe(1));
+    const selectedFile = getByRole("button", { name: "rules.md" });
+    expect(selectedFile).toHaveClass("rules-file-item", "is-active");
+    expect(selectedFile).toHaveAttribute("aria-pressed", "true");
+    expect(selectedFile.closest("li")).toBeTruthy();
     fireEvent.change(getByLabelText("Markdown rule content"), {
       target: { value: "# First rule\nInspect before editing." },
     });

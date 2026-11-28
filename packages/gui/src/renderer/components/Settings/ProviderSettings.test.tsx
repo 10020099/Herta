@@ -43,6 +43,7 @@ describe("ProviderSettings model discovery", () => {
     // the saved address before exercising the draft-forwarding contract.
     await screen.findByDisplayValue("https://api.example.com/v1");
     const fetch = await screen.findByRole("button", { name: "Fetch models" });
+    expect(fetch).toHaveClass("provider-models-fetch");
     fireEvent.click(fetch);
     await waitFor(() =>
       expect(mock.calls.fetchProviderModels).toEqual([

@@ -160,6 +160,7 @@ export function ProjectRulesSettings(): JSX.Element {
                     <button
                       className={`rules-file-item${file.name === selectedName ? " is-active" : ""}`}
                       type="button"
+                      aria-pressed={file.name === selectedName}
                       disabled={saving}
                       onClick={() => {
                         setSelectedName(file.name);

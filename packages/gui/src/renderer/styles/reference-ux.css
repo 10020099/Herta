@@ -9320,51 +9320,90 @@ button.commit-view__path:hover {
 
 
 /* ── Project-rule settings ─────────────────────────────────────────── */
-.rules-file-list {
+/* Reset list and button UA chrome explicitly. Without the list reset Chromium
+   leaves the bullet beside each filename; without appearance/font resets the
+   filename chip reads as a browser button instead of a blue-white control. */
+.settings-content .rules-file-list {
   display: flex;
   flex-wrap: wrap;
   gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
-.rules-file-item {
-  padding: 6px 9px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  color: var(--ink, #111);
+.settings-content .rules-file-list li { margin: 0; padding: 0; list-style: none; }
+.settings-content .rules-file-item {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 5px 10px;
+  font: 500 12px/1.35 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--accent-deep, #1f4fae);
   cursor: pointer;
-  background: var(--panel, #fff);
-  border: 1px solid var(--line, #d1d5db);
-  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent-blue, #2563eb) 6%, var(--panel-solid, #fff));
+  border: 1px solid color-mix(in srgb, var(--accent-blue, #2563eb) 20%, var(--hairline, #d7dfe9));
+  border-radius: 8px;
+  box-shadow: none;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
-.rules-file-item:hover { border-color: var(--accent-deep, #4d86ff); }
-.rules-file-item.is-active {
-  color: #fff;
-  background: var(--accent-deep, #4d86ff);
-  border-color: var(--accent-deep, #4d86ff);
+.settings-content .rules-file-item:hover:not(:disabled) {
+  color: var(--accent-deep, #1f4fae);
+  background: color-mix(in srgb, var(--accent-blue, #2563eb) 12%, var(--panel-solid, #fff));
+  border-color: color-mix(in srgb, var(--accent-blue, #2563eb) 42%, var(--hairline, #d7dfe9));
 }
-.rules-file-item:focus-visible {
-  outline: 2px solid var(--accent-deep, #4d86ff);
+.settings-content .rules-file-item.is-active {
+  color: var(--accent-deep, #1f4fae);
+  background: color-mix(in srgb, var(--accent-blue, #2563eb) 14%, var(--panel-solid, #fff));
+  border-color: color-mix(in srgb, var(--accent-blue, #2563eb) 55%, var(--hairline, #d7dfe9));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-blue, #2563eb) 10%, transparent);
+}
+.settings-content .rules-file-item:focus-visible {
+  outline: 2px solid var(--accent-blue, #2563eb);
   outline-offset: 2px;
 }
+.settings-content .rules-file-item:disabled { opacity: .55; cursor: not-allowed; }
 .mcp-save-ok {
   align-self: center;
   font-size: 12.5px;
   color: #1f7a3d;
 }
 
-/* Collapsible MCP service cards: keep a multi-server configuration scannable. */
-.mcp-server-summary {
+/* Collapsible MCP service rows are real controls, not browser-default buttons.
+   The stronger Settings-scoped selector intentionally wins over Chromium's
+   UA appearance even in packaged builds with the reset stylesheet ordering. */
+.settings-content .mcp-server-summary {
+  appearance: none;
+  -webkit-appearance: none;
   display: flex;
   min-width: 0;
+  min-height: 38px;
   flex: 1;
   align-items: center;
   gap: 9px;
-  padding: 5px 0;
+  padding: 7px 11px;
   text-align: left;
-  color: inherit;
-  background: transparent;
-  border: 0;
+  font: inherit;
+  color: var(--ink, #1b2b3b);
+  background: color-mix(in srgb, var(--accent-blue, #2563eb) 5%, var(--panel-solid, #fff));
+  border: 1px solid color-mix(in srgb, var(--accent-blue, #2563eb) 16%, var(--hairline, #d7dfe9));
+  border-radius: 8px;
+  box-shadow: none;
   cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
+.settings-content .mcp-server-summary:hover:not(:disabled),
+.settings-content .mcp-server-summary[aria-expanded="true"] {
+  color: var(--accent-deep, #1f4fae);
+  background: color-mix(in srgb, var(--accent-blue, #2563eb) 10%, var(--panel-solid, #fff));
+  border-color: color-mix(in srgb, var(--accent-blue, #2563eb) 38%, var(--hairline, #d7dfe9));
+}
+.settings-content .mcp-server-summary:focus-visible {
+  outline: 2px solid var(--accent-blue, #2563eb);
+  outline-offset: 2px;
+}
+.settings-content .mcp-server-summary:disabled { opacity: .55; cursor: not-allowed; }
 .mcp-server-status {
   width: 8px;
   height: 8px;
@@ -9396,37 +9435,52 @@ button.commit-view__path:hover {
 .mcp-server-card:has(.mcp-server-summary[aria-expanded="true"]) { border-color: rgba(77, 134, 255, .38); box-shadow: 0 4px 16px rgba(35, 62, 105, .07); }
 
 /* ── Provider model discovery ────────────────────────────────────────────
-   The model selectors intentionally reuse `.settings-select-*`: their
-   inline-flex trigger takes the selected model's natural width instead of a
-   fixed long input, matching the Coprocessor selector. */
+   The fetch action is a compact blue-white secondary control, not a native
+   browser button. Model selectors intentionally reuse `.settings-select-*`. */
 .provider-models-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
-.provider-models-fetch {
+.settings-content .provider-models-fetch {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
   flex: 0 0 auto;
-  padding: 4px 9px;
-  border: 1px solid var(--hairline, rgba(0, 0, 0, 0.12));
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 5px 11px;
+  border: 1px solid color-mix(in srgb, var(--accent-blue, #2563eb) 24%, var(--hairline, #d7dfe9));
   border-radius: 8px;
-  background: var(--glass-a55);
-  color: var(--accent, #2f7d92);
-  font: inherit;
+  background: color-mix(in srgb, var(--accent-blue, #2563eb) 7%, var(--panel-solid, #fff));
+  color: var(--accent-deep, #1f4fae);
+  font-family: inherit;
   font-size: 12px;
+  font-weight: 500;
   line-height: 1.4;
   cursor: pointer;
+  box-shadow: none;
   transition:
     border-color 120ms ease,
-    background-color 120ms ease;
+    background-color 120ms ease,
+    color 120ms ease;
 }
-.provider-models-fetch:hover:not(:disabled) {
-  border-color: var(--accent, #2f7d92);
-  background: var(--glass-a82);
+.settings-content .provider-models-fetch:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent-blue, #2563eb) 55%, var(--hairline, #d7dfe9));
+  background: color-mix(in srgb, var(--accent-blue, #2563eb) 13%, var(--panel-solid, #fff));
 }
-.provider-models-fetch:disabled {
+.settings-content .provider-models-fetch:focus-visible {
+  outline: 2px solid var(--accent-blue, #2563eb);
+  outline-offset: 2px;
+}
+.settings-content .provider-models-fetch:disabled {
   color: var(--muted-4);
+  background: var(--ink-a03);
+  border-color: var(--ink-a10);
   cursor: not-allowed;
+  opacity: .7;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -8,11 +8,12 @@ import { McpSettings } from "./McpSettings.js";
 describe("McpSettings", () => {
   it("adds and saves a Streamable HTTP server with request headers", async () => {
     const mock = createMockHertaBridge();
-    const { getByRole, getByLabelText, queryByText } = renderWithLocale(
-      <HertaBridgeProvider bridge={mock.bridge}>
-        <McpSettings />
-      </HertaBridgeProvider>,
-    );
+    const { container, getByRole, getByLabelText, queryByText } =
+      renderWithLocale(
+        <HertaBridgeProvider bridge={mock.bridge}>
+          <McpSettings />
+        </HertaBridgeProvider>,
+      );
 
     await waitFor(() => expect(mock.calls.getMcpConfig).toBe(1));
     fireEvent.click(getByRole("button", { name: "Add service" }));
@@ -45,6 +46,10 @@ describe("McpSettings", () => {
         },
       ]),
     );
+    const serviceSummary = container.querySelector(".mcp-server-summary");
+    expect(serviceSummary).not.toBeNull();
+    expect(serviceSummary).toHaveClass("mcp-server-summary");
+    expect(serviceSummary).toHaveAttribute("aria-expanded", "true");
     expect(
       queryByText(
         "MCP configuration saved. Create a new session to use the updated services.",
