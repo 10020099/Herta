@@ -46,17 +46,22 @@ import {
   clearDeepSeekKey,
   clearMiniMaxKey,
   clearMiniMaxPlanKey,
+  clearSecret,
   getDeepSeekKeyStatus,
   getMiniMaxKeyStatus,
   getMiniMaxPlanKeyStatus,
   getProviderStatus,
+  getSecretStatus,
   readDeepSeekKeyPlain,
   readMiniMaxKeyPlain,
   readMiniMaxPlanKeyPlain,
   readProviderConfig,
+  readSecretPlain,
   setDeepSeekKey,
   setMiniMaxKey,
   setMiniMaxPlanKey,
+  setProviderKey,
+  setSecret,
 } from "./key-store.js";
 
 describe("key-store", () => {
@@ -69,6 +74,44 @@ describe("key-store", () => {
   });
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("stores and masks Gemini in the same synchronous secure store", () => {
+    setSecret("gemini", "  fake-gemini-1234  ");
+    expect(readSecretPlain("gemini")).toBe("fake-gemini-1234");
+    expect(getSecretStatus("gemini")).toEqual({
+      set: true,
+      hint: "1234",
+      encrypted: true,
+    });
+    clearSecret("gemini");
+    expect(readSecretPlain("gemini")).toBeNull();
+  });
+
+  it("replacing only a key preserves endpoint, role models, and effort options", () => {
+    const options = {
+      baseUrl: "https://gateway.invalid/v1",
+      actorModel: "custom-actor",
+      backendModel: "custom-backend",
+      routerModel: "custom-router",
+      thinking: "xhigh" as const,
+      anthropicOutputEffort: "max" as const,
+    };
+    setProviderKey("openai", "fake-old", options);
+    setProviderKey("openai", "fake-new");
+    expect(readProviderConfig("openai")).toMatchObject({
+      ...options,
+      apiKey: "fake-new",
+    });
+    setProviderKey("deepseek", "fake-ds-old", {
+      baseUrl: "https://ds-gateway.invalid",
+      backendModel: "ds-custom",
+    });
+    setDeepSeekKey("fake-ds-new");
+    expect(readProviderConfig("deepseek")).toMatchObject({
+      baseUrl: "https://ds-gateway.invalid",
+      backendModel: "ds-custom",
+    });
   });
 
   it("ignores malformed hand-edited provider config instead of passing unsafe values into adapters", () => {

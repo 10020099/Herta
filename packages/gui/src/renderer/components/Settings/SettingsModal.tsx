@@ -14,8 +14,10 @@ import { BanzhuanSettings } from "./BanzhuanSettings.js";
 import { ContextSettings } from "./ContextSettings.js";
 import { DreamSettings } from "./DreamSettings.js";
 import { FlowSettings } from "./FlowSettings.js";
+import { KeysSettings } from "./KeysSettings.js";
 import { LanguageSettings } from "./LanguageSettings.js";
 import { McpSettings } from "./McpSettings.js";
+import { ModelSettings } from "./ModelSettings.js";
 import { ProjectRulesSettings } from "./ProjectRulesSettings.js";
 import { ProviderSettings } from "./ProviderSettings.js";
 import { primeSettings } from "./settings-snapshot.js";
@@ -265,11 +267,25 @@ const GROUPS = [
         rows: false,
       },
       {
+        key: "keys",
+        labelKey: "nav.keys" satisfies MessageKey,
+        Icon: DeepSeekIcon,
+        Pane: KeysSettings,
+        rows: true,
+      },
+      {
         key: "banzhuan",
         labelKey: "nav.coprocessor" satisfies MessageKey,
         Icon: ChipIcon,
         Pane: BanzhuanSettings,
         rows: true,
+      },
+      {
+        key: "models",
+        labelKey: "nav.models" satisfies MessageKey,
+        Icon: ChipIcon,
+        Pane: ModelSettings,
+        rows: false,
       },
       {
         key: "mcp",

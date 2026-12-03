@@ -24,6 +24,14 @@ import type { SessionSearchHit } from "./session-search.js";
 
 // ───── Provider types ─────
 
+export type BackendRouting = "active" | "catalog";
+export type CatalogBaseUrls = Partial<
+  Record<"deepseek" | "anthropic" | "openai" | "gemini", string>
+>;
+
+export type OtherProvider = "anthropic" | "openai" | "gemini";
+export type OtherProviderKeys = Partial<Record<OtherProvider, string>>;
+
 /** Supported model provider types. */
 export type ProviderType =
   | "deepseek"
@@ -100,6 +108,13 @@ export interface AppServerConfig {
     readonly type?: ProviderType;
     /** API key for the selected provider. */
     readonly apiKey: string;
+    /** Separate from the active provider credential; used only by DeepSeek routes. */
+    readonly deepseekApiKey?: string;
+    readonly catalogBaseUrls?: CatalogBaseUrls;
+    readonly backendRouting?: BackendRouting;
+    readonly anthropicApiKey?: string;
+    readonly openaiApiKey?: string;
+    readonly geminiApiKey?: string;
     /** DeepSeek completion model used by the actor (only relevant for deepseek type). */
     readonly actorModel: string;
     /** Chat model used by the coding backend. */
@@ -624,6 +639,7 @@ export type RenameSessionResult =
 /** The live model choice (ADR 0081): seeded from `AppServerConfig`, changed
  *  by `SessionHost.setModels`. */
 export interface SessionModels {
+  readonly backendRouting?: BackendRouting;
   readonly actorModel: string;
   readonly backendModel: string;
   readonly thinking?: ThinkingEffort;
@@ -670,6 +686,7 @@ export interface SessionHost {
    *  session reads it through a getter, so the NEXT turn uses the new value with
    *  no restart. Pass "" to clear. Persistence is the caller's job (key-store). */
   setDeepSeekKey(key: string): void;
+  setProviderKey(provider: OtherProvider, key: string): void;
   /** Update the PDF-picture transcription switch (Settings, 2026-10-01): the
    *  NEXT attach, in any session, reads it — no restart. On until set.
    *  Persistence is the caller's job. */

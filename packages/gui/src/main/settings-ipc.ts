@@ -31,7 +31,7 @@ import {
   writeMcpConfig,
 } from "@herta/app-server";
 import { writeFileAtomicSync } from "@herta/core";
-import { validateDeepSeekKey } from "@herta/providers";
+import { validateDeepSeekKey, validateProviderKey } from "@herta/providers";
 import { findBash } from "@herta/tools";
 import { app, type ipcMain } from "electron";
 import { CMD } from "../preload/channels.js";
@@ -58,14 +58,13 @@ import {
 } from "./app-global-settings.js";
 import {
   type AppSettings,
+  chosenModel,
   dreamEnabled,
   effectiveModels,
   isBackendThinking,
   isCompactionLevel,
-  isModelChoice,
   isProviderType,
   isThinkingEffort,
-  normalizeModelChoice,
   readAppSettings,
   readAppSettingsSync,
   updateAppSettings,
@@ -75,19 +74,32 @@ import {
   clearMiniMaxKey,
   clearMiniMaxPlanKey,
   clearProviderKey,
+  clearSecret,
   getDeepSeekKeyStatus,
   getMiniMaxKeyStatus,
   getMiniMaxPlanKeyStatus,
   getProviderStatus,
+  getSecretStatus,
   type ProviderConfig,
   readMiniMaxKeyPlain,
   readProviderConfig,
+  readProviderOptions,
   setDeepSeekKey,
   setMiniMaxKey,
   setMiniMaxPlanKey,
   setProviderKey,
+  setSecret,
   updateProviderConfig,
 } from "./key-store.js";
+import {
+  catalogBaseUrls,
+  isOtherProvider,
+  keyedBy,
+  modelCatalogFor,
+  type OtherProvider,
+  type ProviderKeys,
+  storedProviderKeys,
+} from "./provider-keys.js";
 import { fetchProviderModels } from "./provider-models.js";
 import {
   MINIMAX_CONTROL_TIMEOUT_MS,
@@ -164,6 +176,10 @@ export interface SettingsIpcDeps {
    *  read and write (the service's `appWorkspaceRoot`). */
   readonly workspaceRoot: () => string;
   readonly voice: VoiceSettingsState;
+  readonly providerKeys?: () => ProviderKeys;
+  /** Persisted provider/options changed since this host was constructed. */
+  readonly providerRestartRequired?: () => boolean;
+  readonly validateKey?: typeof validateProviderKey;
   /** The Dream flag the RUNNING host was built with; undefined before
    *  bootstrap. Optional for tests. */
   readonly dreamRunning?: () => boolean | undefined;
@@ -175,6 +191,33 @@ export function attentionSettingsOf(s: GlobalSettings): AttentionSettings {
     notifications: s.notifications ?? true,
     keepAwake: s.keepAwake ?? true,
   };
+}
+
+function providerKeysOf(deps: SettingsIpcDeps): ProviderKeys {
+  return deps.providerKeys?.() ?? storedProviderKeys();
+}
+
+function modelsOf(deps: SettingsIpcDeps, settings: AppSettings) {
+  const active = isProviderType(settings.activeProvider)
+    ? settings.activeProvider
+    : "deepseek";
+  return effectiveModels(
+    settings,
+    process.env,
+    keyedBy(providerKeysOf(deps)),
+    readProviderOptions(active),
+  );
+}
+
+function applyModels(deps: SettingsIpcDeps, settings: AppSettings): void {
+  if (deps.providerRestartRequired?.()) return;
+  const { actorModel, backendModel, backendRouting, thinking } = modelsOf(
+    deps,
+    settings,
+  );
+  deps
+    .host()
+    ?.setModels({ actorModel, backendModel, backendRouting, thinking });
 }
 
 type ForkProviderOptions = Omit<ProviderConfig, "type" | "apiKey">;
@@ -296,18 +339,28 @@ export function settingRows(deps: SettingsIpcDeps): SettingRows {
     backend: {
       get: async () => {
         const s = await readAppSettings(workspaceRoot());
-        const v = s.backend?.thinking;
+        const v = modelsOf(deps, s).thinking;
         // `findBash` reads PATH: on Windows it finds bash beside the git
         // there.
         await hooks.pathReady;
         return {
-          thinking: isBackendThinking(v) ? v : "high",
+          thinking: v,
+          editable:
+            !deps.providerRestartRequired?.() &&
+            (s.models?.backendRouting === "catalog" ||
+              !readProviderOptions(
+                isProviderType(s.activeProvider)
+                  ? s.activeProvider
+                  : "deepseek",
+              ).thinking),
           // Whether 板砖 can run here at all (ADR 0086): it needs a bash,
           // and the pane says so when there is none.
           bashFound: findBash() !== null,
         };
       },
       set: async (value) => {
+        if (deps.providerRestartRequired?.())
+          throw new Error("Restart Herta to apply provider settings first");
         const cfg = value as { thinking?: unknown } | null | undefined;
         // Validate like theme/locale: an off-enum value would fail the
         // read-side shape check downstream — refuse it instead of
@@ -323,46 +376,113 @@ export function settingRows(deps: SettingsIpcDeps): SettingRows {
             backend: { ...s.backend, thinking },
           }),
         );
-        deps.host()?.setModels({ thinking: effectiveModels(next).thinking });
+        if (!deps.providerRestartRequired?.())
+          deps.host()?.setModels({ thinking: modelsOf(deps, next).thinking });
       },
     },
-    // Settings → DeepSeek → 模型: per-stage model (2026-08-17). An env
-    // override, if set, still wins at the next bootstrap — it is the dev/lab
-    // knob.
     model: {
       get: async () => {
         const s = await readAppSettings(workspaceRoot());
+        const live = modelsOf(deps, s);
+        const active = isProviderType(s.activeProvider)
+          ? s.activeProvider
+          : "deepseek";
+        const config = readProviderOptions(active);
+        const activeModels = effectiveModels(
+          { ...s, models: { ...s.models, backendRouting: "active" } },
+          process.env,
+          keyedBy(providerKeysOf(deps)),
+          config,
+        );
         return {
-          actor: normalizeModelChoice(s.models?.actor) ?? "deepseek-v4-pro",
-          // Default `deepseek-flash` (the vision-capable flash, ADR 0048
-          // §5a/§5b) — must match buildConfig's, or the pane shows a model
-          // the next boot will not use. A legacy name in the file reads as
-          // its successor here too, so the pane shows what the boot will
-          // run.
-          backend: normalizeModelChoice(s.models?.backend) ?? "deepseek-flash",
+          actor: live.actorModel,
+          backend: live.backendModel,
+          backendRouting: live.backendRouting,
+          activeProvider: active,
+          restartRequired: deps.providerRestartRequired?.() ?? false,
+          activeBackendModel: activeModels.backendModel,
+          actorEditable:
+            active === "deepseek" &&
+            !config?.actorModel &&
+            !process.env.HERTA_ACTOR_MODEL,
+          catalog: modelCatalogFor(keyedBy(providerKeysOf(deps))),
         };
       },
       set: async (value) => {
+        if (deps.providerRestartRequired?.())
+          throw new Error("Restart Herta to apply provider settings first");
         const cfg = value as
-          | { actor?: unknown; backend?: unknown }
+          | { actor?: unknown; backend?: unknown; backendRouting?: unknown }
           | null
           | undefined;
-        if (!isModelChoice(cfg?.actor) || !isModelChoice(cfg?.backend)) return;
-        const { actor, backend } = cfg;
-        const next = await updateAppSettings(
-          workspaceRoot(),
-          (s): AppSettings => ({
+        if (
+          typeof cfg?.actor !== "string" ||
+          typeof cfg.backend !== "string" ||
+          (cfg.backendRouting !== undefined &&
+            cfg.backendRouting !== "active" &&
+            cfg.backendRouting !== "catalog")
+        ) {
+          throw new TypeError("Invalid model selection");
+        }
+        await updateAppSettings(workspaceRoot(), (s): AppSettings => {
+          if (deps.providerRestartRequired?.())
+            throw new Error("Restart Herta to apply provider settings first");
+          const live = modelsOf(deps, s);
+          const active = isProviderType(s.activeProvider)
+            ? s.activeProvider
+            : "deepseek";
+          const config = readProviderOptions(active);
+          const keyed = keyedBy(providerKeysOf(deps));
+          const editableActor = active === "deepseek" && !config?.actorModel;
+          if (
+            (editableActor &&
+              cfg.actor !== live.actorModel &&
+              chosenModel(cfg.actor, "herta", keyed) !== cfg.actor) ||
+            (!editableActor &&
+              cfg.actor !== live.actorModel &&
+              cfg.actor !== s.models?.actor)
+          ) {
+            throw new TypeError(
+              "Invalid actor model; use Model Provider settings",
+            );
+          }
+          const routing =
+            cfg.backendRouting ??
+            (active === "deepseek" && !config?.backendModel && !config?.baseUrl
+              ? "catalog"
+              : "active");
+          if (routing === "catalog") {
+            if (chosenModel(cfg.backend, "banzhuan", keyed) !== cfg.backend) {
+              throw new TypeError("Invalid or unkeyed catalog model");
+            }
+          } else {
+            const activeModels = effectiveModels(
+              { ...s, models: { ...s.models, backendRouting: "active" } },
+              process.env,
+              keyed,
+              config,
+            );
+            if (cfg.backend !== activeModels.backendModel)
+              throw new TypeError(
+                "Use Model Provider settings for the active backend",
+              );
+          }
+          return {
             ...s,
-            models: { ...s.models, actor, backend },
-          }),
-        );
-        // Live (ADR 0081): Herta's next turn and 板砖's next dispatch use
-        // them. An env override still wins, as at a fresh start.
-        const live = effectiveModels(next);
-        deps.host()?.setModels({
-          actorModel: live.actorModel,
-          backendModel: live.backendModel,
+            models: {
+              ...s.models,
+              ...(editableActor &&
+              chosenModel(cfg.actor, "herta", keyed) === cfg.actor
+                ? { actor: cfg.actor as string }
+                : {}),
+              ...(routing === "catalog"
+                ? { backend: cfg.backend as string }
+                : {}),
+              backendRouting: routing as "active" | "catalog",
+            },
+          };
         });
+        applyModels(deps, await readAppSettings(workspaceRoot()));
       },
     },
     // Settings → Language. App-global (per-user) preference; the renderer
@@ -834,14 +954,24 @@ export function registerSettingsHandlers(deps: SettingsIpcDeps): void {
       if (
         typeof rawKey !== "string" ||
         rawKey.trim().length === 0 ||
-        rawKey.length > 4_096
+        rawKey.length > 4_096 ||
+        hasControlCharacters(rawKey)
       ) {
         throw new TypeError("Invalid provider key");
       }
       const options = parseForkProviderOptions(rawOptions);
       if (options === null)
         throw new TypeError("Invalid provider configuration");
-      const saved = setProviderKey(rawType, rawKey.trim(), options);
+      const saved = setProviderKey(
+        rawType,
+        rawKey.trim(),
+        rawOptions === undefined ? undefined : options,
+      );
+      if (!deps.providerRestartRequired?.()) {
+        if (rawType === "deepseek") deps.host()?.setDeepSeekKey(rawKey.trim());
+        else if (isOtherProvider(rawType))
+          deps.host()?.setProviderKey(rawType, rawKey.trim());
+      }
       return { encrypted: saved.encrypted };
     },
   );
@@ -861,19 +991,81 @@ export function registerSettingsHandlers(deps: SettingsIpcDeps): void {
     if (!isProviderType(rawType))
       throw new TypeError("Unsupported provider type");
     clearProviderKey(rawType);
+    if (rawType === "deepseek") deps.host()?.setDeepSeekKey("");
+    else if (isOtherProvider(rawType)) deps.host()?.setProviderKey(rawType, "");
+  });
+  const providerArg = (value: unknown): OtherProvider => {
+    if (!isOtherProvider(value)) throw new TypeError("not a provider");
+    return value;
+  };
+  const applyCatalogKey = async (provider: OtherProvider): Promise<void> => {
+    if (deps.providerRestartRequired?.()) return;
+    deps.host()?.setProviderKey(provider, providerKeysOf(deps)[provider] ?? "");
+    applyModels(deps, await readAppSettings(deps.workspaceRoot()));
+  };
+  handle(CMD.getProviderKeyStatus, async (_e, value: unknown) =>
+    getSecretStatus(providerArg(value)),
+  );
+  handle(
+    CMD.setCatalogProviderKey,
+    async (_e, value: unknown, key: unknown) => {
+      const provider = providerArg(value);
+      if (
+        typeof key !== "string" ||
+        !key.trim() ||
+        key.length > 4_096 ||
+        hasControlCharacters(key)
+      ) {
+        return { ok: false as const, reason: "rejected" as const };
+      }
+      const trimmed = key.trim();
+      const verdict = await (deps.validateKey ?? validateProviderKey)(
+        provider,
+        trimmed,
+        { baseUrl: catalogBaseUrls()[provider] },
+      );
+      if (verdict === "rejected")
+        return { ok: false as const, reason: "rejected" as const };
+      // Only touch the secret: providers.json still owns endpoint and role options.
+      const { encrypted } = setSecret(provider, trimmed);
+      await applyCatalogKey(provider);
+      return {
+        ok: true as const,
+        encrypted,
+        status: getSecretStatus(provider),
+        unverified: verdict === "unreachable",
+      };
+    },
+  );
+  handle(CMD.clearCatalogProviderKey, async (_e, value: unknown) => {
+    const provider = providerArg(value);
+    clearSecret(provider);
+    deps.host()?.setProviderKey(provider, "");
+    applyModels(deps, await readAppSettings(deps.workspaceRoot()));
+    return { ok: true as const, status: getSecretStatus(provider) };
   });
   handle(CMD.setDeepSeekKey, async (_e, key: string) => {
+    if (
+      typeof key !== "string" ||
+      !key.trim() ||
+      key.length > 4_096 ||
+      hasControlCharacters(key)
+    ) {
+      return { ok: false as const, reason: "rejected" as const };
+    }
     const trimmed = key.trim();
     // Validate before persisting (a cheap token-free auth check). A rejected
     // key is never stored, so "Connected" stays truthful and no doomed turn
     // ever runs. A check we couldn't complete (offline) saves anyway, flagged
     // `unverified`, rather than blocking the user.
-    const verdict = await validateDeepSeekKey(trimmed);
+    const verdict = await validateDeepSeekKey(trimmed, {
+      baseUrl: catalogBaseUrls().deepseek,
+    });
     if (verdict === "rejected") {
       return { ok: false as const, reason: "rejected" as const };
     }
     const { encrypted } = setDeepSeekKey(trimmed);
-    deps.host()?.setDeepSeekKey(trimmed);
+    if (!deps.providerRestartRequired?.()) deps.host()?.setDeepSeekKey(trimmed);
     return {
       ok: true as const,
       encrypted,

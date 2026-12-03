@@ -84,11 +84,27 @@ import {
 } from "@herta/knowledge/dream-prompt";
 import { FileMemoryManager } from "@herta/memory";
 import {
+  type AnthropicEffort,
   type ApiKey,
+  catalogAnthropicProvider as anthropicProvider,
   deepseekCompletionProvider,
   deepseekProvider,
   deepseekWebClient,
+  type GeminiThinkingLevel,
+  catalogGeminiProvider as geminiProvider,
+  type OpenAIEffort,
+  catalogOpenAIProvider as openaiProvider,
 } from "@herta/providers";
+import {
+  type BackendEffort,
+  claudeEffort as catalogClaudeEffort,
+  geminiThinkingLevel as catalogGeminiThinkingLevel,
+  gptEffort as catalogGptEffort,
+  catalogModel,
+  type ProviderId,
+  providerOf,
+  readsImages,
+} from "@herta/providers/catalog";
 import {
   browserActTool,
   browserNavigateTool,
@@ -117,7 +133,12 @@ import {
   createChatProvider,
   createCompletionProvider,
 } from "./provider-factory.js";
-import type { AppServerConfig, ProviderType, ThinkingEffort } from "./types.js";
+import type {
+  AppServerConfig,
+  OtherProviderKeys,
+  ProviderType,
+  ThinkingEffort,
+} from "./types.js";
 import { loadEffectiveRules } from "./workspace-rules.js";
 
 // The usage log (token counts per model call) — a host that builds its
@@ -152,6 +173,25 @@ export { installUsageLog } from "./usage-log.js";
  */
 export const BACKEND_PROVIDER_MAX_RETRIES = 0;
 
+export function backendProviderOf(model: string): ProviderId {
+  return providerOf(model);
+}
+
+export function gptEffort(thinking: BackendEffort): OpenAIEffort {
+  return catalogGptEffort(thinking);
+}
+
+export function geminiThinkingLevel(
+  model: string,
+  thinking: BackendEffort,
+): GeminiThinkingLevel {
+  return catalogGeminiThinkingLevel(model, thinking);
+}
+
+export function claudeEffort(thinking: BackendEffort): AnthropicEffort {
+  return catalogClaudeEffort(thinking);
+}
+
 /**
  * The backend (板砖) model's provider, built the ONE way both hosts build it
  * (2026-09-03). The desktop session and the CLI each spelled this out —
@@ -166,27 +206,149 @@ export const BACKEND_PROVIDER_MAX_RETRIES = 0;
  */
 export function createBackendProvider(opts: {
   readonly apiKey: ApiKey;
+  readonly deepseekApiKey?: ApiKey;
   readonly model: string;
-  readonly thinking?: "low" | "high" | "max" | "off" | false;
-  /** The dev-only chaos/staging base URL (see AppServerConfig.providers). */
+  readonly thinking?: ThinkingEffort | false;
+  readonly backendRouting?: import("./types.js").BackendRouting;
+  readonly legacyType?: ProviderType;
+  readonly legacyActorModel?: string;
+  readonly legacyAnthropicOutputEffort?: ThinkingEffort;
+  readonly catalogBaseUrls?: import("./types.js").CatalogBaseUrls;
   readonly baseUrl?: string;
-  /** Test seam. */
+  readonly anthropicApiKey?: string;
+  readonly openaiApiKey?: string;
+  readonly geminiApiKey?: string;
   readonly fetchImpl?: typeof fetch;
 }): ProviderAdapter {
-  return deepseekProvider({
+  // An existing gateway may use an official model name. Only an explicit
+  // catalog choice can move it to another provider/credential/endpoint.
+  const useCatalog =
+    opts.backendRouting === "catalog" ||
+    (opts.backendRouting === undefined &&
+      (opts.legacyType === undefined || opts.legacyType === "deepseek"));
+  if (
+    !useCatalog &&
+    opts.legacyType !== "anthropic" &&
+    opts.legacyType !== "openai"
+  ) {
+    return createChatProvider({
+      type: opts.legacyType ?? "deepseek",
+      apiKey: opts.apiKey,
+      model: opts.model,
+      actorModel: opts.legacyActorModel ?? opts.model,
+      ...(opts.thinking !== undefined
+        ? { thinking: opts.thinking === false ? "off" : opts.thinking }
+        : {}),
+      ...(opts.legacyAnthropicOutputEffort !== undefined
+        ? { anthropicOutputEffort: opts.legacyAnthropicOutputEffort }
+        : {}),
+      ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
+      ...(opts.fetchImpl !== undefined ? { fetchImpl: opts.fetchImpl } : {}),
+      maxRetries: BACKEND_PROVIDER_MAX_RETRIES,
+    });
+  }
+  const provider =
+    !useCatalog &&
+    (opts.legacyType === "anthropic" || opts.legacyType === "openai")
+      ? opts.legacyType
+      : (catalogModel(opts.model)?.provider ?? backendProviderOf(opts.model));
+  const thinking =
+    opts.thinking === "medium"
+      ? "high"
+      : opts.thinking === "none" || opts.thinking === "minimal"
+        ? "low"
+        : opts.thinking === "xhigh"
+          ? "max"
+          : opts.thinking;
+  const configuredBase = !useCatalog
+    ? opts.baseUrl
+    : (opts.catalogBaseUrls?.[provider] ??
+      (provider === "deepseek" &&
+      (opts.legacyType === undefined || opts.legacyType === "deepseek")
+        ? opts.baseUrl
+        : undefined));
+  const baseUrl = configuredBase
+    ?.trim()
+    .replace(/\/+$/, "")
+    .replace(
+      provider === "gemini"
+        ? /\/v1beta$/
+        : provider === "deepseek"
+          ? /$^/
+          : /\/v1$/,
+      "",
+    );
+  const common = {
     site: "backend",
-    apiKey: opts.apiKey,
-    model: opts.model,
-    thinking:
-      opts.thinking === "off" || opts.thinking === false
-        ? false
-        : (opts.thinking ?? "high"),
-    // The turn loop's retry policy paces a rate limit; the transport must
-    // not stack its own retries under it (see the constant).
     maxRetries: BACKEND_PROVIDER_MAX_RETRIES,
-    ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
+    ...(baseUrl ? { baseUrl } : {}),
     ...(opts.fetchImpl !== undefined ? { fetchImpl: opts.fetchImpl } : {}),
-  });
+  };
+  switch (provider) {
+    case "anthropic":
+      return anthropicProvider({
+        ...common,
+        apiKey: useCatalog ? (opts.anthropicApiKey ?? "") : opts.apiKey,
+        model: opts.model,
+        ...(!useCatalog ? { maxTokens: 8192 } : {}),
+        ...(!useCatalog && opts.legacyAnthropicOutputEffort !== undefined
+          ? opts.legacyAnthropicOutputEffort === "off"
+            ? {}
+            : {
+                effort: (opts.legacyAnthropicOutputEffort === "none" ||
+                opts.legacyAnthropicOutputEffort === "minimal"
+                  ? "low"
+                  : opts.legacyAnthropicOutputEffort === "xhigh"
+                    ? "max"
+                    : opts.legacyAnthropicOutputEffort) as AnthropicEffort,
+              }
+          : { effort: claudeEffort(thinking) }),
+      });
+    case "openai":
+      return openaiProvider({
+        ...common,
+        apiKey: useCatalog ? (opts.openaiApiKey ?? "") : opts.apiKey,
+        model: opts.model,
+        ...(!useCatalog
+          ? {
+              maxTokens: null,
+              reasoning:
+                opts.thinking !== undefined &&
+                opts.thinking !== "off" &&
+                opts.thinking !== false,
+              reasoningSummary: false,
+            }
+          : {}),
+        ...(!useCatalog
+          ? opts.thinking === undefined ||
+            opts.thinking === "off" ||
+            opts.thinking === false
+            ? {}
+            : { effort: opts.thinking as OpenAIEffort }
+          : { effort: gptEffort(thinking) }),
+      });
+    case "gemini":
+      return geminiProvider({
+        ...common,
+        apiKey: opts.geminiApiKey ?? "",
+        model: opts.model,
+        thinkingLevel: geminiThinkingLevel(opts.model, thinking),
+      });
+    case "deepseek":
+      return deepseekProvider({
+        ...common,
+        apiKey:
+          opts.deepseekApiKey ??
+          (opts.legacyType === undefined || opts.legacyType === "deepseek"
+            ? opts.apiKey
+            : ""),
+        model: opts.model,
+        thinking:
+          thinking === "off" || thinking === false
+            ? false
+            : (thinking ?? "high"),
+      });
+  }
 }
 
 /**
@@ -203,7 +365,83 @@ export function createBackendProvider(opts: {
  * itself from the model name it is handed.
  */
 export function isVisionModel(model: string): boolean {
-  return model === "deepseek-flash" || model.includes("vision");
+  return readsImages(model);
+}
+
+export function liveBackendProvider(opts: {
+  readonly models: () => {
+    readonly backendModel: string;
+    readonly thinking?: ThinkingEffort | false;
+    readonly backendRouting?: import("./types.js").BackendRouting;
+  };
+  readonly providerKeys: () => OtherProviderKeys;
+  readonly apiKey: ApiKey;
+  readonly deepseekApiKey?: ApiKey;
+  readonly baseUrl?: string;
+  readonly catalogBaseUrls?: import("./types.js").CatalogBaseUrls;
+  readonly legacyType?: ProviderType;
+  readonly legacyActorModel?: string;
+  readonly legacyAnthropicOutputEffort?: ThinkingEffort;
+  readonly build?: typeof createBackendProvider;
+}): () => ProviderAdapter {
+  const build = opts.build ?? createBackendProvider;
+  let builtFor = "";
+  let built: ProviderAdapter | null = null;
+  return () => {
+    const m = opts.models();
+    const keys = opts.providerKeys();
+    const useCatalog =
+      m.backendRouting === "catalog" ||
+      (m.backendRouting === undefined &&
+        (opts.legacyType === undefined || opts.legacyType === "deepseek"));
+    const provider = useCatalog
+      ? backendProviderOf(m.backendModel)
+      : (opts.legacyType ?? "deepseek");
+    const providerKey =
+      useCatalog && provider !== "deepseek"
+        ? (keys[provider as keyof OtherProviderKeys] ?? "")
+        : "";
+    const want = JSON.stringify([
+      m.backendModel,
+      m.thinking,
+      m.backendRouting,
+      provider,
+      providerKey,
+    ]);
+    if (built === null || want !== builtFor) {
+      built = build({
+        apiKey: opts.apiKey,
+        model: m.backendModel,
+        ...(opts.deepseekApiKey !== undefined
+          ? { deepseekApiKey: opts.deepseekApiKey }
+          : {}),
+        ...(m.backendRouting !== undefined
+          ? { backendRouting: m.backendRouting }
+          : {}),
+        ...(m.thinking !== undefined ? { thinking: m.thinking } : {}),
+        ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
+        ...(opts.catalogBaseUrls !== undefined
+          ? { catalogBaseUrls: opts.catalogBaseUrls }
+          : {}),
+        ...(opts.legacyType !== undefined
+          ? { legacyType: opts.legacyType }
+          : {}),
+        ...(opts.legacyActorModel !== undefined
+          ? { legacyActorModel: opts.legacyActorModel }
+          : {}),
+        ...(opts.legacyAnthropicOutputEffort !== undefined
+          ? { legacyAnthropicOutputEffort: opts.legacyAnthropicOutputEffort }
+          : {}),
+        ...(keys.anthropic !== undefined
+          ? { anthropicApiKey: keys.anthropic }
+          : {}),
+        ...(keys.openai !== undefined ? { openaiApiKey: keys.openai } : {}),
+        ...(keys.gemini !== undefined ? { geminiApiKey: keys.gemini } : {}),
+      });
+      builtFor = want;
+    }
+    return built;
+  };
 }
 
 /** The digest tool's side model as both hosts mount it (ADR 0043): the

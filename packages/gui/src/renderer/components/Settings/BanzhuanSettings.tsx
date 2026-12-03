@@ -4,7 +4,10 @@ import { useDemoDeviceCycle } from "../../hooks/useDemoDeviceCycle.js";
 import type { BanzhuanDeviceState } from "../../hooks/useDeviceState.js";
 import type { MessageKey } from "../../i18n/keys.js";
 import { useLocale, useT } from "../../i18n/LocaleProvider.js";
-import type { BackendThinking } from "../../ipc/bridge-types.js";
+import type {
+  BackendThinking,
+  ThinkingEffort,
+} from "../../ipc/bridge-types.js";
 import { BanzhuanDemoCard } from "../UtilityRail/BanzhuanDemoCard.js";
 import { Select } from "./Select.js";
 import { SettingRow } from "./SettingRow.js";
@@ -192,6 +195,7 @@ export function BanzhuanSettings(): JSX.Element {
     "banzhuan.thinking",
     "high",
   );
+  const [thinkingEditable, setThinkingEditable] = useState(true);
   const [failed, setFailed] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   // Once the user picks, the in-flight async load must not clobber the pick.
@@ -218,6 +222,7 @@ export function BanzhuanSettings(): JSX.Element {
         if (!alive) return;
         if (!touchedRef.current) setThinking(c.thinking);
         setBashFound(c.bashFound);
+        setThinkingEditable(c.editable !== false);
       },
       () => {
         if (alive) setLoadFailed(true);
@@ -320,15 +325,22 @@ export function BanzhuanSettings(): JSX.Element {
             title={t("banzhuan.thinking")}
             description={t("banzhuan.thinkingDesc")}
             control={
-              <Select<BackendThinking>
+              <Select<ThinkingEffort>
                 value={thinking}
+                disabled={!thinkingEditable}
                 ariaLabel={t("banzhuan.thinking")}
                 options={[
+                  ...(!["low", "high", "max"].includes(thinking)
+                    ? [{ value: thinking, label: thinking }]
+                    : []),
                   { value: "low", label: t("banzhuan.thinking.low") },
                   { value: "high", label: t("banzhuan.thinking.high") },
                   { value: "max", label: t("banzhuan.thinking.max") },
                 ]}
-                onChange={onThinking}
+                onChange={(value) => {
+                  if (value === "low" || value === "high" || value === "max")
+                    onThinking(value);
+                }}
               />
             }
           />

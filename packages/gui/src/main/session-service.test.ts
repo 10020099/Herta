@@ -13,6 +13,7 @@ import { join, parse } from "node:path";
 import type { Session, SessionMetadata } from "@herta/app-server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CMD } from "../preload/channels.js";
+import { providerKeysFromEnv } from "./provider-keys.js";
 import {
   apiKeyForProvider,
   buildConfig,
@@ -34,6 +35,12 @@ import {
   snapshot,
   startForwarders,
 } from "./session-service.js";
+
+const secureStore = vi.hoisted(() => ({ dir: "" }));
+vi.mock("electron", () => ({
+  app: { getPath: () => secureStore.dir, isPackaged: false },
+  safeStorage: { isEncryptionAvailable: () => false },
+}));
 
 describe("legacy MCP migration", () => {
   it("offers only a pending legacy file, copies it without removing the source, and honors the one-time decision", async () => {
@@ -300,6 +307,142 @@ describe("buildConfig", () => {
   });
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it("carries the other providers' keys only when the caller hands them (ADR 0088 step 1); a blank one is none", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "herta-bc-cwd-"));
+    const home = mkdtempSync(join(tmpdir(), "herta-bc-home-"));
+    const withKey = await buildConfig(
+      cwd,
+      home,
+      "sk-test-123",
+      undefined,
+      undefined,
+      undefined,
+      { anthropic: " claude-key ", openai: "gpt-key", gemini: "" },
+    );
+    expect(withKey.providers.anthropicApiKey).toBe("claude-key");
+    expect(withKey.providers.openaiApiKey).toBe("gpt-key");
+    expect(withKey.providers).not.toHaveProperty("geminiApiKey");
+    const blank = await buildConfig(
+      cwd,
+      home,
+      "sk-test-123",
+      undefined,
+      undefined,
+      undefined,
+      { anthropic: "  " },
+    );
+    expect(blank.providers).not.toHaveProperty("anthropicApiKey");
+    const none = await buildConfig(cwd, home, "sk-test-123");
+    expect(none.providers).not.toHaveProperty("anthropicApiKey");
+  });
+
+  it("boot uses the secure store's catalog keys and matching endpoint options, never env credentials", async () => {
+    const { setProviderKey, setSecret } = await import("./key-store.js");
+    const { writeAppSettings } = await import("./app-settings.js");
+    const cwd = mkdtempSync(join(tmpdir(), "herta-bc-catalog-"));
+    secureStore.dir = cwd;
+    try {
+      setProviderKey("openai", "fake-active-key", {
+        baseUrl: "https://gateway.invalid/v1",
+        actorModel: "gateway-actor",
+        backendModel: "gpt-6.2-sol",
+        routerModel: "gateway-router",
+        thinking: "xhigh",
+      });
+      setProviderKey("anthropic", "fake-claude-key", {
+        baseUrl: "https://claude-gateway.invalid",
+      });
+      setSecret("gemini", "fake-gemini-key");
+      vi.stubEnv("HERTA_OPENAI_API_KEY", "must-not-replace-gateway-key");
+      await writeAppSettings(cwd, {
+        activeProvider: "openai",
+        models: { backend: "claude-opus-5-5" },
+      });
+      const active = await buildConfig(
+        cwd,
+        cwd,
+        "fake-deepseek-key",
+        undefined,
+        "https://dev-ds.invalid",
+      );
+      expect(active.providers).toMatchObject({
+        type: "openai",
+        apiKey: "fake-active-key",
+        deepseekApiKey: "fake-deepseek-key",
+        actorModel: "gateway-actor",
+        backendModel: "gpt-6.2-sol",
+        backendRouting: "active",
+        routerModel: "gateway-router",
+        baseUrl: "https://gateway.invalid/v1",
+        openaiApiKey: "fake-active-key",
+        anthropicApiKey: "fake-claude-key",
+        geminiApiKey: "fake-gemini-key",
+        catalogBaseUrls: {
+          openai: "https://gateway.invalid",
+          anthropic: "https://claude-gateway.invalid",
+          deepseek: "https://dev-ds.invalid",
+        },
+      });
+      expect(active.thinking).toBe("xhigh");
+      await writeAppSettings(cwd, {
+        activeProvider: "openai",
+        models: { backend: "claude-opus-5-5", backendRouting: "catalog" },
+        backend: { thinking: "low" },
+      });
+      const catalog = await buildConfig(cwd, cwd, "fake-deepseek-key");
+      expect(catalog.providers).toMatchObject({
+        apiKey: "fake-active-key",
+        backendModel: "claude-opus-5-5",
+        backendRouting: "catalog",
+        actorModel: "gateway-actor",
+      });
+      expect(catalog.thinking).toBe("low");
+    } finally {
+      secureStore.dir = "";
+    }
+  });
+
+  it("a DeepSeek dev URL never becomes a non-DeepSeek active provider's endpoint", async () => {
+    const { writeAppSettings } = await import("./app-settings.js");
+    const cwd = mkdtempSync(join(tmpdir(), "herta-bc-isolation-"));
+    await writeAppSettings(cwd, {
+      activeProvider: "anthropic",
+      models: { actor: "deepseek-flash", backend: "deepseek-flash" },
+    });
+    const config = await buildConfig(
+      cwd,
+      cwd,
+      "fake-ds",
+      undefined,
+      "https://dev-ds.invalid",
+      undefined,
+      {},
+    );
+    expect(config.providers).toMatchObject({
+      type: "anthropic",
+      apiKey: "",
+      baseUrl: "https://api.anthropic.com",
+      actorModel: "claude-sonnet-5",
+      backendModel: "claude-sonnet-5",
+      backendRouting: "active",
+      deepseekApiKey: "fake-ds",
+    });
+  });
+
+  it("reads the other providers' keys from their env names, and nothing else; a blank one is none", () => {
+    expect(
+      providerKeysFromEnv({
+        HERTA_ANTHROPIC_API_KEY: "a",
+        HERTA_OPENAI_API_KEY: "o",
+        HERTA_GEMINI_API_KEY: "g",
+        ANTHROPIC_API_KEY: "not this",
+        OPENAI_API_KEY: "not this",
+      }),
+    ).toEqual({ anthropic: "a", openai: "o", gemini: "g" });
+    expect(providerKeysFromEnv({})).toEqual({});
+    expect(providerKeysFromEnv({ HERTA_OPENAI_API_KEY: " " })).toEqual({});
   });
 
   it("returns a config with the secure-store key, dirs, models, and thinking", async () => {

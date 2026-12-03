@@ -153,6 +153,32 @@ describe("Session — the live model (ADR 0081)", () => {
 });
 
 describe("SessionHost.setModels (ADR 0081)", () => {
+  it("keeps active-provider and DeepSeek credentials independent during live key changes", () => {
+    const config = mkConfig();
+    const host = createSessionHost({
+      ...config,
+      providers: {
+        ...config.providers,
+        type: "anthropic",
+        apiKey: "ant-old",
+        deepseekApiKey: "ds-old",
+      },
+    });
+    const holders = host as unknown as {
+      keyHolder: { current: string };
+      deepseekKeyHolder: { current: string };
+    };
+    host.setDeepSeekKey("ds-new");
+    expect(holders.keyHolder.current).toBe("ant-old");
+    expect(holders.deepseekKeyHolder.current).toBe("ds-new");
+    host.setProviderKey("openai", "openai-new");
+    expect(holders.keyHolder.current).toBe("ant-old");
+    host.setProviderKey("anthropic", "ant-new");
+    expect(holders.keyHolder.current).toBe("ant-new");
+    expect(holders.deepseekKeyHolder.current).toBe("ds-new");
+    host.dispose();
+  });
+
   it("merges a partial change and keeps the rest", () => {
     const host = createSessionHost(mkConfig());
     // A host built from the config holds its choice; a partial update keeps

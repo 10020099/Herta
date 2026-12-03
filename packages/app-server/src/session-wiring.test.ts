@@ -13,11 +13,16 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   BACKEND_PROVIDER_MAX_RETRIES,
   BackendUnavailableError,
+  backendProviderOf,
   backendRunId,
+  claudeEffort,
   createBackendProvider,
   createBackendStack,
+  geminiThinkingLevel,
+  gptEffort,
   hostNoteFor,
   isVisionModel,
+  liveBackendProvider,
 } from "./session-wiring.js";
 
 describe("BACKEND_PROVIDER_MAX_RETRIES", () => {
@@ -114,6 +119,113 @@ describe("createBackendProvider — the one backend provider both hosts build (2
     expect(low[0]?.reasoning_effort).toBe("low");
   });
 
+  it("a `claude-` model gets the Claude adapter with the key it is handed and the effort mapped; anything else stays on DeepSeek (ADR 0088 step 1)", async () => {
+    expect(backendProviderOf("claude-opus-5-5")).toBe("anthropic");
+    expect(backendProviderOf("deepseek-flash")).toBe("deepseek");
+    expect(claudeEffort("off")).toBe("low");
+    expect(claudeEffort(false)).toBe("low");
+    expect(claudeEffort("low")).toBe("low");
+    expect(claudeEffort(undefined)).toBe("high");
+    expect(claudeEffort("max")).toBe("max");
+
+    const seen: Array<{ url: string; key: string | null; body: unknown }> = [];
+    const fetchImpl = (async (url: unknown, init?: RequestInit) => {
+      seen.push({
+        url: String(url),
+        key: new Headers(init?.headers).get("authorization"),
+        body: JSON.parse(String(init?.body)),
+      });
+      return new Response("{}", { status: 429 });
+    }) as unknown as typeof fetch;
+    const provider = createBackendProvider({
+      apiKey: "deepseek-key",
+      anthropicApiKey: "claude-key",
+      model: "claude-sonnet-5-5",
+      thinking: "max",
+      fetchImpl,
+    });
+    expect(provider.provider).toBe("anthropic");
+    await (async () => {
+      for await (const _ev of provider.streamChat(
+        frame,
+        new AbortController().signal,
+      )) {
+        // consume
+      }
+    })().catch(() => undefined);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.url.startsWith("https://api.anthropic.com/")).toBe(true);
+    // This SDK sends the key as a bearer token.
+    expect(seen[0]?.key).toBe("Bearer claude-key");
+    expect(seen[0]?.body).toMatchObject({
+      model: "claude-sonnet-5-5",
+      output_config: { effort: "max" },
+    });
+    expect(
+      createBackendProvider({ apiKey: "k", model: "deepseek-flash" }).provider,
+    ).toBeUndefined();
+  });
+
+  it("a `gpt-` model gets the GPT adapter and a `gemini-` model the Gemini one, each with its own key and its effort mapped (ADR 0088 step 1)", async () => {
+    expect(backendProviderOf("gpt-6.2-sol")).toBe("openai");
+    expect(backendProviderOf("gemini-4-neon")).toBe("gemini");
+    expect(gptEffort("off")).toBe("low");
+    expect(gptEffort("max")).toBe("max");
+    expect(geminiThinkingLevel("gemini-4-hydrogen", "max")).toBe("xhigh");
+    expect(geminiThinkingLevel("gemini-4-carbon", "max")).toBe("high");
+    expect(geminiThinkingLevel("gemini-4-neon", false)).toBe("low");
+    expect(geminiThinkingLevel("gemini-4-neon", undefined)).toBe("high");
+
+    const seen: Array<{ url: string; headers: Headers; body: unknown }> = [];
+    const fetchImpl = (async (url: unknown, init?: RequestInit) => {
+      seen.push({
+        url: String(url),
+        headers: new Headers(init?.headers),
+        body: JSON.parse(String(init?.body)),
+      });
+      return new Response("{}", { status: 400 });
+    }) as unknown as typeof fetch;
+    const drain = async (p: ReturnType<typeof createBackendProvider>) => {
+      try {
+        for await (const _ev of p.streamChat(
+          frame,
+          new AbortController().signal,
+        )) {
+          // consume
+        }
+      } catch {
+        // the 400 is what we want
+      }
+    };
+    const gpt = createBackendProvider({
+      apiKey: "deepseek-key",
+      openaiApiKey: "gpt-key",
+      model: "gpt-6.2-sol",
+      thinking: "low",
+      fetchImpl,
+    });
+    expect(gpt.provider).toBe("openai");
+    await drain(gpt);
+    expect(seen[0]?.url).toBe("https://api.openai.com/v1/responses");
+    expect(seen[0]?.headers.get("authorization")).toBe("Bearer gpt-key");
+    expect(seen[0]?.body).toMatchObject({ reasoning: { effort: "low" } });
+
+    const gemini = createBackendProvider({
+      apiKey: "deepseek-key",
+      geminiApiKey: "gemini-key",
+      model: "gemini-4-carbon",
+      thinking: "max",
+      fetchImpl,
+    });
+    expect(gemini.provider).toBe("gemini");
+    await drain(gemini);
+    expect(seen[1]?.url).toContain("generativelanguage.googleapis.com");
+    expect(seen[1]?.headers.get("x-goog-api-key")).toBe("gemini-key");
+    expect(seen[1]?.body).toMatchObject({
+      generation_config: { thinking_level: "high" },
+    });
+  });
+
   it("honours the base-URL lever", async () => {
     const urls: string[] = [];
     const fetchImpl = (async (url: unknown) => {
@@ -136,6 +248,259 @@ describe("createBackendProvider — the one backend provider both hosts build (2
     })().catch(() => undefined);
     expect(urls[0]?.startsWith("http://127.0.0.1:9/chaos")).toBe(true);
   });
+  it("keeps a catalog-named model on the active OpenAI-compatible gateway", async () => {
+    const seen: {
+      url: string;
+      key: string | null;
+      body: Record<string, unknown>;
+    }[] = [];
+    const provider = createBackendProvider({
+      apiKey: "gateway-key",
+      openaiApiKey: "official-key",
+      model: "gpt-6.2-sol",
+      legacyType: "openai-compat",
+      baseUrl: "https://gateway.example/v1/",
+      fetchImpl: (async (url, init) => {
+        seen.push({
+          url: String(url),
+          key: new Headers(init?.headers).get("authorization"),
+          body: JSON.parse(String(init?.body)),
+        });
+        return new Response("rate limited", { status: 429 });
+      }) as typeof fetch,
+    });
+    await (async () => {
+      for await (const _ of provider.streamChat(
+        frame,
+        new AbortController().signal,
+      )) {
+        /* drain */
+      }
+    })().catch(() => undefined);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      url: "https://gateway.example/v1/chat/completions",
+      key: "Bearer gateway-key",
+      body: { model: "gpt-6.2-sol" },
+    });
+  });
+
+  it("an explicit catalog choice uses that provider's key and saved endpoint", async () => {
+    const seen: { url: string; key: string | null }[] = [];
+    const provider = createBackendProvider({
+      apiKey: "gateway-key",
+      openaiApiKey: "catalog-key",
+      model: "gpt-6.2-sol",
+      legacyType: "openai-compat",
+      backendRouting: "catalog",
+      baseUrl: "https://unrelated-gateway.example/v1",
+      catalogBaseUrls: { openai: "https://openai-proxy.example/v1/" },
+      fetchImpl: (async (url, init) => {
+        seen.push({
+          url: String(url),
+          key: new Headers(init?.headers).get("authorization"),
+        });
+        return new Response("bad request", { status: 400 });
+      }) as typeof fetch,
+    });
+    await (async () => {
+      for await (const _ of provider.streamChat(
+        frame,
+        new AbortController().signal,
+      )) {
+        /* drain */
+      }
+    })().catch(() => undefined);
+    expect(seen).toEqual([
+      {
+        url: "https://openai-proxy.example/v1/responses",
+        key: "Bearer catalog-key",
+      },
+    ]);
+  });
+
+  it("uses a separate DeepSeek key and endpoint when the active provider is another vendor", async () => {
+    const seen: { url: string; key: string | null }[] = [];
+    const provider = createBackendProvider({
+      apiKey: "anthropic-key",
+      deepseekApiKey: "deepseek-key",
+      model: "deepseek-flash",
+      legacyType: "anthropic",
+      backendRouting: "catalog",
+      baseUrl: "https://api.anthropic.com",
+      catalogBaseUrls: { deepseek: "https://deepseek-proxy.example" },
+      fetchImpl: (async (url, init) => {
+        seen.push({
+          url: String(url),
+          key: new Headers(init?.headers).get("authorization"),
+        });
+        return new Response("bad request", { status: 400 });
+      }) as typeof fetch,
+    });
+    await (async () => {
+      for await (const _ of provider.streamChat(
+        frame,
+        new AbortController().signal,
+      )) {
+        /* drain */
+      }
+    })().catch(() => undefined);
+    expect(seen).toEqual([
+      {
+        url: "https://deepseek-proxy.example/chat/completions",
+        key: "Bearer deepseek-key",
+      },
+    ]);
+  });
+
+  it("preserves separate Anthropic output effort and exactly one version prefix on the active route", async () => {
+    const bodies: { url: string; body: unknown }[] = [];
+    const provider = createBackendProvider({
+      apiKey: "ant-key",
+      model: "claude-sonnet-5-5",
+      legacyType: "anthropic",
+      thinking: "medium",
+      legacyAnthropicOutputEffort: "max",
+      baseUrl: "https://claude-proxy.example/",
+      fetchImpl: (async (url, init) => {
+        bodies.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+        return new Response("rate limited", { status: 429 });
+      }) as typeof fetch,
+    });
+    await (async () => {
+      for await (const _ of provider.streamChat(
+        frame,
+        new AbortController().signal,
+      )) {
+        /* drain */
+      }
+    })().catch(() => undefined);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({
+      url: "https://claude-proxy.example/v1/messages",
+      body: { max_tokens: 8192, output_config: { effort: "max" } },
+    });
+  });
+  it.each([
+    "openai",
+    "openai-compat",
+  ] as const)("active %s with thinking off keeps provider token defaults and omits reasoning", async (legacyType) => {
+    let body: Record<string, unknown> | undefined;
+    const p = createBackendProvider({
+      apiKey: "fake-key",
+      model: "gpt-4o",
+      legacyType,
+      thinking: "off",
+      baseUrl: "https://gateway.invalid/v1",
+      fetchImpl: (async (_url, init) => {
+        body = JSON.parse(String(init?.body));
+        return new Response("bad request", { status: 400 });
+      }) as typeof fetch,
+    });
+    await (async () => {
+      for await (const _ of p.streamChat(frame, new AbortController().signal)) {
+        /* drain */
+      }
+    })().catch(() => {});
+    expect(body).toMatchObject({ model: "gpt-4o" });
+    expect(body).not.toHaveProperty("max_output_tokens");
+    expect(body).not.toHaveProperty("max_tokens");
+    expect(body).not.toHaveProperty("reasoning");
+  });
+
+  it("active OpenAI streams keep the state trailer and reject an EOF without a terminal event", async () => {
+    let request: Record<string, unknown> | undefined;
+    const provider = createBackendProvider({
+      apiKey: "active-openai-key",
+      model: "custom-openai-model",
+      legacyType: "openai",
+      thinking: "medium",
+      baseUrl: "https://openai-proxy.example/v1/",
+      fetchImpl: (async (_url, init) => {
+        request = JSON.parse(String(init?.body));
+        return new Response("", {
+          headers: { "content-type": "text/event-stream" },
+        });
+      }) as typeof fetch,
+    });
+    expect(provider.provider).toBe("openai");
+    await expect(
+      (async () => {
+        for await (const _ of provider.streamChat(
+          {
+            ...frame,
+            backendSystem: "contract",
+            scopedMemory: "",
+            trailingState: "keep this finding",
+          },
+          new AbortController().signal,
+        )) {
+          /* drain */
+        }
+      })(),
+    ).rejects.toThrow(/stream ended/);
+    expect(request).toMatchObject({ reasoning: { effort: "medium" } });
+    expect((request?.input as unknown[]).at(-1)).toEqual({
+      role: "developer",
+      content: [{ type: "input_text", text: "keep this finding" }],
+    });
+  });
+
+  it("active Claude rejects a refusal and uses a rotated key on its next request", async () => {
+    let key = "first-key";
+    const keys: (string | null)[] = [];
+    const provider = createBackendProvider({
+      apiKey: () => key,
+      model: "custom-claude-model",
+      legacyType: "anthropic",
+      fetchImpl: (async (_url, init) => {
+        keys.push(new Headers(init?.headers).get("authorization"));
+        const events = [
+          {
+            type: "message_start",
+            message: {
+              id: "msg_1",
+              type: "message",
+              role: "assistant",
+              model: "custom-claude-model",
+              content: [],
+              usage: { input_tokens: 1, output_tokens: 0 },
+            },
+          },
+          {
+            type: "message_delta",
+            delta: { stop_reason: "refusal" },
+            usage: { output_tokens: 0 },
+          },
+          { type: "message_stop" },
+        ];
+        return new Response(
+          events
+            .map(
+              (event) =>
+                `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+            )
+            .join(""),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }) as typeof fetch,
+    });
+    expect(provider.provider).toBe("anthropic");
+    for (const next of ["first-key", "rotated-key"]) {
+      key = next;
+      await expect(
+        (async () => {
+          for await (const _ of provider.streamChat(
+            frame,
+            new AbortController().signal,
+          )) {
+            /* drain */
+          }
+        })(),
+      ).rejects.toMatchObject({ code: "refusal", retryable: false });
+    }
+    expect(keys).toEqual(["Bearer first-key", "Bearer rotated-key"]);
+  });
 });
 
 const originalEnv = { ...process.env };
@@ -155,6 +520,84 @@ function mkWorkspace(): string {
 const noAsk: AskResolver = {
   present: async () => "deny",
 };
+
+describe("liveBackendProvider — a key set in Settings reaches the next dispatch (ADR 0088)", () => {
+  function setup(model: string) {
+    const choice = { backendModel: model, thinking: "high" as const };
+    const keys: { anthropic?: string; openai?: string; gemini?: string } = {};
+    const builds: Array<Parameters<typeof createBackendProvider>[0]> = [];
+    const get = liveBackendProvider({
+      models: () => choice,
+      providerKeys: () => keys,
+      apiKey: () => "sk-deepseek",
+      build: (o) => {
+        builds.push(o);
+        return new FakeProvider({ turns: [] });
+      },
+    });
+    return { choice, keys, builds, get };
+  }
+
+  it("builds once and keeps the adapter while nothing changes", () => {
+    const { get, builds } = setup("claude-opus-5-5");
+    const first = get();
+    expect(get()).toBe(first);
+    expect(builds).toHaveLength(1);
+  });
+
+  it("rebuilds when the selected provider's key changes, with the new key", () => {
+    const { get, keys, builds } = setup("claude-opus-5-5");
+    get();
+    keys.anthropic = "sk-ant-new";
+    get();
+    expect(builds).toHaveLength(2);
+    expect(builds[1]?.anthropicApiKey).toBe("sk-ant-new");
+  });
+
+  it("does not rebuild for another provider's key", () => {
+    const { get, keys, builds } = setup("gpt-6.2-sol");
+    keys.openai = "sk-openai";
+    get();
+    keys.gemini = "g-key";
+    get();
+    expect(builds).toHaveLength(1);
+  });
+
+  it("rebuilds when the model or the effort changes", () => {
+    const { get, choice, builds } = setup("deepseek-flash");
+    get();
+    choice.backendModel = "gemini-4-hydrogen";
+    get();
+    (choice as { thinking: string }).thinking = "max";
+    get();
+    expect(builds.map((b) => [b.model, b.thinking])).toEqual([
+      ["deepseek-flash", "high"],
+      ["gemini-4-hydrogen", "high"],
+      ["gemini-4-hydrogen", "max"],
+    ]);
+  });
+  it("rebuilds when the routing changes even if the model name stays the same", () => {
+    const builds: Parameters<typeof createBackendProvider>[0][] = [];
+    const choice: {
+      backendModel: string;
+      backendRouting: "active" | "catalog";
+    } = { backendModel: "gpt-6.2-sol", backendRouting: "active" };
+    const get = liveBackendProvider({
+      models: () => choice,
+      providerKeys: () => ({ openai: "official-key" }),
+      apiKey: "gateway-key",
+      legacyType: "openai-compat",
+      build: (o) => {
+        builds.push(o);
+        return new FakeProvider({ turns: [] });
+      },
+    });
+    get();
+    choice.backendRouting = "catalog";
+    get();
+    expect(builds.map((o) => o.backendRouting)).toEqual(["active", "catalog"]);
+  });
+});
 
 describe("createBackendStack", () => {
   // A bash that "exists": any existing path satisfies findBash's override
@@ -283,6 +726,10 @@ describe("createBackendStack", () => {
     expect(names("deepseek-v4-pro")).not.toContain("view_image");
     expect(isVisionModel("deepseek-v4-flash")).toBe(false);
     expect(isVisionModel("deepseek-v4-pro")).toBe(false);
+    // Claude's models all read pictures (ADR 0088).
+    expect(names("claude-opus-5-5")).toContain("view_image");
+    expect(names("gpt-6.2-sol")).toContain("view_image");
+    expect(names("gemini-4-hydrogen")).toContain("view_image");
   });
 
   it("resolves 板砖's provider and the vision tool when a dispatch starts, from the live model (ADR 0081)", () => {

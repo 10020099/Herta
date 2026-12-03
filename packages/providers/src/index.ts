@@ -9,6 +9,16 @@ export {
   anthropicCompletionProvider,
   anthropicProvider,
 } from "./anthropic/index.js";
+export type {
+  AnthropicEffort,
+  AnthropicProviderOpts,
+} from "./anthropic/provider.js";
+// Provider-specific adapters used by the model catalog for 板砖. Their names
+// are distinct from the fork's existing general-purpose adapters.
+export {
+  AnthropicProvider as CatalogAnthropicProvider,
+  anthropicProvider as catalogAnthropicProvider,
+} from "./anthropic/provider.js";
 export type { ResolveOpts } from "./config/resolve-deepseek-key.js";
 export {
   resolveDeepSeekKey,
@@ -19,6 +29,8 @@ export type {
   ValidateKeyOpts,
 } from "./config/validate-deepseek-key.js";
 export { validateDeepSeekKey } from "./config/validate-deepseek-key.js";
+export type { KeyedProvider } from "./config/validate-provider-key.js";
+export { validateProviderKey } from "./config/validate-provider-key.js";
 export type { DeepseekCompletionProviderOpts } from "./deepseek/completion-factory.js";
 export { deepseekCompletionProvider } from "./deepseek/completion-factory.js";
 export type { DeepseekProviderOpts } from "./deepseek/factory.js";
@@ -32,6 +44,19 @@ export {
 } from "./deepseek/web-client.js";
 export type { ProviderErrorCode, ProviderErrorInit } from "./errors.js";
 export { ProviderError } from "./errors.js";
+export type {
+  GeminiProviderOpts,
+  GeminiThinkingLevel,
+} from "./gemini/provider.js";
+export {
+  GeminiProvider as CatalogGeminiProvider,
+  geminiProvider as catalogGeminiProvider,
+} from "./gemini/provider.js";
+export type { OpenAIEffort, OpenAIProviderOpts } from "./openai/provider.js";
+export {
+  OpenAIProvider as CatalogOpenAIProvider,
+  openaiProvider as catalogOpenAIProvider,
+} from "./openai/provider.js";
 export type { ApiKey } from "./openai-compat/api-key.js";
 export { resolveApiKey } from "./openai-compat/api-key.js";
 export type { OpenAICompatibleCompletionProviderOpts } from "./openai-compat/completion-provider.js";

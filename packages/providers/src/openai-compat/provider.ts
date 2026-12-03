@@ -9,6 +9,8 @@ import { mapStream } from "./stream.js";
 import { translate } from "./translate.js";
 
 export interface OpenAICompatibleProviderOpts {
+  /** Non-DeepSeek compatible services keep a distinct resume identity. */
+  provider?: string;
   baseUrl: string;
   apiKey: ApiKey;
   model: string;
@@ -35,6 +37,9 @@ export interface OpenAICompatibleProviderOpts {
 }
 
 export class OpenAICompatibleProvider implements ProviderAdapter {
+  get provider(): string | undefined {
+    return this.opts.provider;
+  }
   constructor(private readonly opts: OpenAICompatibleProviderOpts) {}
 
   streamChat(

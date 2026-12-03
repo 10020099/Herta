@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  chosenModel,
   dreamEnabled,
   effectiveModels,
   isBackendThinking,
@@ -187,5 +188,109 @@ describe("app-settings", () => {
     const out = (await readAppSettings(ws)) as Record<string, unknown>;
     expect(out.other).toBe(42);
     expect((out.dream as { enabled: boolean }).enabled).toBe(false);
+  });
+});
+
+describe("fork and catalog model routing", () => {
+  const allKeys = () => true;
+  const config = {
+    type: "openai" as const,
+    apiKey: "fake-key",
+    baseUrl: "https://gateway.invalid/v1",
+    actorModel: "custom-actor",
+    backendModel: "gpt-6.2-sol",
+    thinking: "xhigh" as const,
+  };
+
+  it("keeps a matching catalog name on the active gateway until explicitly opted in", () => {
+    const settings = {
+      activeProvider: "openai" as const,
+      models: { actor: "deepseek-flash", backend: "claude-opus-5-5" },
+    };
+    expect(effectiveModels(settings, {}, allKeys, config)).toEqual({
+      actorModel: "custom-actor",
+      backendModel: "gpt-6.2-sol",
+      backendRouting: "active",
+      thinking: "xhigh",
+    });
+    expect(
+      effectiveModels(
+        {
+          ...settings,
+          models: { ...settings.models, backendRouting: "catalog" },
+        },
+        {},
+        allKeys,
+        config,
+      ),
+    ).toEqual({
+      actorModel: "custom-actor",
+      backendModel: "claude-opus-5-5",
+      backendRouting: "catalog",
+      thinking: "high",
+    });
+  });
+
+  it("keeps non-DeepSeek defaults and developer overrides on the active provider", () => {
+    expect(
+      effectiveModels(
+        {
+          activeProvider: "anthropic",
+          models: { actor: "deepseek-flash", backend: "deepseek-flash" },
+        },
+        {},
+        allKeys,
+      ),
+    ).toMatchObject({
+      actorModel: "claude-sonnet-5",
+      backendModel: "claude-sonnet-5",
+      backendRouting: "active",
+    });
+    expect(
+      effectiveModels(
+        { activeProvider: "openai-compat" },
+        { HERTA_ACTOR_MODEL: "custom", HERTA_BACKEND_MODEL: "custom-backend" },
+        allKeys,
+      ),
+    ).toMatchObject({
+      actorModel: "custom",
+      backendModel: "custom-backend",
+      backendRouting: "active",
+    });
+  });
+
+  it("retains DeepSeek gateway configuration and explicit active routing", () => {
+    expect(
+      effectiveModels({}, {}, allKeys, { baseUrl: "https://gateway.invalid" }),
+    ).toMatchObject({ backendRouting: "active" });
+    expect(
+      effectiveModels(
+        { models: { backendRouting: "active", backend: "deepseek-v4-pro" } },
+        {},
+        allKeys,
+      ),
+    ).toMatchObject({
+      backendModel: "deepseek-v4-pro",
+      backendRouting: "active",
+    });
+  });
+
+  it("normalizes retired catalog names for backend only, and falls back without a key", () => {
+    expect(chosenModel("claude-opus-5", "banzhuan", allKeys)).toBe(
+      "claude-opus-5-5",
+    );
+    expect(chosenModel("claude-opus-5", "herta", allKeys)).toBeUndefined();
+    const settings = {
+      models: {
+        backend: "gemini-4-hydrogen",
+        backendRouting: "catalog" as const,
+      },
+    };
+    expect(effectiveModels(settings, {}, allKeys).backendModel).toBe(
+      "gemini-4-hydrogen",
+    );
+    expect(effectiveModels(settings, {}, () => false).backendModel).toBe(
+      "deepseek-flash",
+    );
   });
 });

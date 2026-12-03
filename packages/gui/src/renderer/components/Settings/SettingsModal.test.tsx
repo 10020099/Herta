@@ -43,7 +43,7 @@ describe("SettingsModal", () => {
       if (hasList) seen.push(item.textContent ?? "");
     }
     // Not vacuous: the panes with scrolling rows are among them.
-    expect(seen).toEqual(["Voice", "Flow", "Coprocessor"]);
+    expect(seen).toEqual(["Voice", "Flow", "API keys", "Coprocessor"]);
   });
 
   it("renders nothing when closed", () => {

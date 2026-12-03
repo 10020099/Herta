@@ -189,10 +189,13 @@ function postMessages(
   apiKey: ApiKey,
   body: unknown,
   signal: AbortSignal,
+  transport: { fetchImpl?: typeof fetch; maxRetries?: number } = {},
 ): Promise<Response> {
+  const normalized = baseUrl.replace(/\/+$/, "");
   return postJsonWithRetry(
     {
-      url: `${baseUrl.replace(/\/$/, "")}/messages`,
+      url: `${normalized.endsWith("/v1") ? normalized : `${normalized}/v1`}/messages`,
+      ...transport,
       apiKey,
       headers: {
         "x-api-key": resolveApiKey(apiKey),
@@ -359,6 +362,7 @@ export interface AnthropicOpts {
   temperature?: number;
   maxTokens?: number;
   fetchImpl?: typeof fetch;
+  maxRetries?: number;
 }
 
 export class AnthropicProvider implements ProviderAdapter {
@@ -380,6 +384,7 @@ export class AnthropicProvider implements ProviderAdapter {
       this.opts.apiKey,
       body,
       signal,
+      { fetchImpl: this.opts.fetchImpl, maxRetries: this.opts.maxRetries },
     );
     if (res.body === null) {
       throw new ProviderError({
@@ -402,6 +407,7 @@ export interface AnthropicCompletionOpts {
   temperature?: number;
   maxTokens?: number;
   fetchImpl?: typeof fetch;
+  maxRetries?: number;
 }
 
 /**
@@ -438,7 +444,10 @@ export class AnthropicCompletionProvider implements CompletionProviderAdapter {
       body.output_config = { effort: this.opts.effort };
     }
 
-    const res = await postMessages(baseUrl, this.opts.apiKey, body, signal);
+    const res = await postMessages(baseUrl, this.opts.apiKey, body, signal, {
+      fetchImpl: this.opts.fetchImpl,
+      maxRetries: this.opts.maxRetries,
+    });
     if (res.body === null) {
       throw new ProviderError({
         code: "sse",

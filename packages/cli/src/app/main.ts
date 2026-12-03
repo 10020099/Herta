@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { loadEffectiveRules, withProjectRules } from "@herta/app-server";
 import {
   AutoReviewer,
   createActorStack,
-  createBackendProvider,
   createBackendStack,
   defaultDigestModel,
   defaultReviewModel,
   defaultWebClient,
   installUsageLog,
+  liveBackendProvider,
   prepareBackendStack,
 } from "@herta/app-server/wiring";
 import {
@@ -18,7 +19,6 @@ import {
   InMemoryToolRegistry,
   importLegacyReviewChoices,
   listSessions,
-  type ProviderAdapter,
   readSessionFile,
   resolveEffectiveWorkspace,
   reviewChoicesFileFor,
@@ -27,6 +27,7 @@ import {
 } from "@herta/core";
 import { type PromptLang, V2ActorDriver } from "@herta/herta";
 import { resolveDeepSeekKey } from "@herta/providers";
+import type { ProviderId } from "@herta/providers/catalog";
 import { canonicalWorkspaceRoot } from "@herta/tools";
 import { CachingAskResolver } from "../render/caching-ask-resolver.js";
 import { NarrativeRenderer } from "../render/narrative-renderer.js";
@@ -231,6 +232,16 @@ export async function main(
   // vision flash has been the default since 2026-08-28, ADR 0048 §5a/§5b).
   // Pro stays one env var away.
   const backendModel = process.env.HERTA_BACKEND_MODEL ?? "deepseek-flash";
+  // The other providers' keys (ADR 0088 §22): the CLI reads them from the
+  // env and has no keys panel.
+  const otherKeys = {
+    anthropic: process.env.HERTA_ANTHROPIC_API_KEY?.trim() || undefined,
+    openai: process.env.HERTA_OPENAI_API_KEY?.trim() || undefined,
+    gemini: process.env.HERTA_GEMINI_API_KEY?.trim() || undefined,
+  };
+  const presentKeys = Object.fromEntries(
+    Object.entries(otherKeys).filter(([, v]) => v !== undefined),
+  ) as { anthropic?: string; openai?: string; gemini?: string };
   // The one way both hosts build it (@herta/app-server's session-wiring):
   // the env supplies the model and the thinking level (HERTA_BACKEND_THINKING
   // accepts low/high/max/false; default "high"), the wiring supplies
@@ -249,25 +260,16 @@ export async function main(
     actorModel: process.env.HERTA_ACTOR_MODEL ?? "deepseek-v4-pro",
     backendModel,
     ...(thinking !== undefined ? { thinking } : {}),
+    keyed: ["deepseek", ...(Object.keys(presentKeys) as ProviderId[])],
   };
-  // One provider per model and effort, built when a dispatch first needs it.
-  let backendProviderKey = "";
-  let backendProviderBuilt: ProviderAdapter | null = null;
-  const backendProvider = (): ProviderAdapter => {
-    const key = `${cliModels.backendModel}|${String(cliModels.thinking)}`;
-    if (backendProviderBuilt === null || key !== backendProviderKey) {
-      backendProviderBuilt = createBackendProvider({
-        apiKey,
-        model: cliModels.backendModel,
-        ...(cliModels.thinking !== undefined
-          ? { thinking: cliModels.thinking }
-          : {}),
-        ...baseUrl,
-      });
-      backendProviderKey = key;
-    }
-    return backendProviderBuilt;
-  };
+  // One provider per model, effort and key, built when a dispatch first
+  // needs it (the one rule the desktop's sessions use too).
+  const backendProvider = liveBackendProvider({
+    models: () => cliModels,
+    providerKeys: () => presentKeys,
+    apiKey,
+    ...baseUrl,
+  });
   const isTty =
     typeof (stdout as { isTTY?: boolean }).isTTY === "boolean" &&
     (stdout as { isTTY?: boolean }).isTTY === true;
@@ -455,6 +457,13 @@ export async function main(
     // Read at each turn's start (ADR 0081): `/model actor …` lands next turn.
     model: () => cliModels.actorModel,
     staticPrefix: actor.staticPrefix,
+    staticPrefixForTurn: () => ({
+      ...actor.staticPrefix,
+      env: withProjectRules(
+        actor.staticPrefix.env,
+        loadEffectiveRules(wsHolder.current).text,
+      ),
+    }),
     bus,
     runtimeFactory: backend.runtimeFactory,
     persister,

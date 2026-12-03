@@ -170,7 +170,8 @@ export type BackendThinking = "low" | "high" | "max";
  *  tier. `bashFound` is read-side information from main: whether 板砖 can run
  *  on this machine at all (ADR 0086). There is no tool-set choice any more. */
 export interface BackendConfig {
-  readonly thinking: BackendThinking;
+  readonly thinking: ThinkingEffort;
+  readonly editable?: boolean;
   readonly bashFound?: boolean;
 }
 
@@ -192,13 +193,32 @@ export interface ContextCompactionConfig {
  *  completion endpoint accepts. */
 export type ModelChoice = "deepseek-v4-pro" | "deepseek-flash";
 
-/** Settings → DeepSeek → 模型: which model drives the actor (Herta's speech /
- *  thought / beats) and which drives 板砖. Both stages pick from the same two
- *  names since the flash reads images (ADR 0048 §5b) — the separate vision
- *  model is gone. Restart-to-apply. */
+export type ProviderId = "deepseek" | "anthropic" | "openai" | "gemini";
+export type OtherProvider = Exclude<ProviderId, "deepseek">;
+
+export interface ModelOption {
+  readonly id: string;
+  readonly provider: ProviderId;
+  readonly label: string;
+  readonly preferred: boolean;
+}
+
+export interface ModelCatalog {
+  readonly herta: readonly ModelOption[];
+  readonly banzhuan: readonly ModelOption[];
+  readonly keyed: readonly ProviderId[];
+}
+
+/** Models read from main include the active fork provider and catalog. */
 export interface ModelConfig {
-  readonly actor: ModelChoice;
-  readonly backend: ModelChoice;
+  readonly actor: string;
+  readonly backend: string;
+  readonly backendRouting?: "active" | "catalog";
+  readonly catalog?: ModelCatalog;
+  readonly activeProvider?: ProviderType;
+  readonly activeBackendModel?: string;
+  readonly actorEditable?: boolean;
+  readonly restartRequired?: boolean;
 }
 
 /** MCP server transport choices exposed by Settings → MCP. */
@@ -983,6 +1003,14 @@ export interface HertaBridge {
   deleteProjectRule?(name: string): Promise<ProjectRuleSaveResult>;
   getContextCompactionConfig?(): Promise<ContextCompactionConfig>;
   setContextCompactionConfig?(cfg: ContextCompactionConfig): Promise<void>;
+  getProviderKeyStatus?(provider: OtherProvider): Promise<DeepSeekKeyStatus>;
+  setCatalogProviderKey?(
+    provider: OtherProvider,
+    key: string,
+  ): Promise<SetKeyResult>;
+  clearCatalogProviderKey?(
+    provider: OtherProvider,
+  ): Promise<{ ok: true; status: DeepSeekKeyStatus }>;
   getActiveProvider?(): Promise<ProviderType>;
   setActiveProvider?(type: ProviderType): Promise<void>;
   getProviderStatus?(type: ProviderType): Promise<ProviderStatus>;

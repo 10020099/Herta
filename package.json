@@ -38,7 +38,13 @@
     "overrides": {
       "@napi-rs/canvas": "-",
       "js-yaml": "^4.3.2",
-      "vite@>=7.0.0 <7.3.8": "7.3.8"
+      "vite@>=7.0.0 <7.3.8": "7.3.8",
+      "sherpa-onnx-node@1.13.6>sherpa-onnx-darwin-arm64": "1.13.6",
+      "sherpa-onnx-node@1.13.6>sherpa-onnx-darwin-x64": "1.13.6",
+      "sherpa-onnx-node@1.13.6>sherpa-onnx-linux-arm64": "1.13.6",
+      "sherpa-onnx-node@1.13.6>sherpa-onnx-linux-x64": "1.13.6",
+      "sherpa-onnx-node@1.13.6>sherpa-onnx-win-ia32": "1.13.6",
+      "sherpa-onnx-node@1.13.6>sherpa-onnx-win-x64": "1.13.6"
     }
   }
 }

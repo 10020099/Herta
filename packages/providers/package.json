@@ -6,7 +6,8 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
-    ".": "./dist/index.js"
+    ".": "./dist/index.js",
+    "./catalog": "./dist/catalog.js"
   },
   "files": [
     "dist"
@@ -16,6 +17,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "1.10.0",
     "@herta/core": "workspace:*"
   },
   "devDependencies": {

@@ -42,6 +42,8 @@ export interface ChatProviderFactoryOpts {
   readonly anthropicOutputEffort?: ThinkingEffort;
   readonly temperature?: number;
   readonly maxTokens?: number;
+  readonly maxRetries?: number;
+  readonly fetchImpl?: typeof fetch;
 }
 
 export interface CompletionProviderFactoryOpts {
@@ -101,9 +103,14 @@ export function createChatProvider(
     ? opts.baseUrl
     : DEFAULT_BASE_URLS[opts.type];
 
+  const transport = {
+    ...(opts.fetchImpl !== undefined ? { fetchImpl: opts.fetchImpl } : {}),
+    ...(opts.maxRetries !== undefined ? { maxRetries: opts.maxRetries } : {}),
+  };
   switch (opts.type) {
     case "deepseek":
       return deepseekProvider({
+        ...transport,
         apiKey: opts.apiKey,
         model: opts.model,
         thinking: deepseekThinking(opts.thinking),
@@ -115,6 +122,7 @@ export function createChatProvider(
       });
     case "openai":
       return openaiResponsesProvider({
+        ...transport,
         apiKey: opts.apiKey,
         // `createChatProvider` serves backend, router, supervisor and title;
         // their caller-selected role model is `opts.model`. The actor model is
@@ -129,6 +137,7 @@ export function createChatProvider(
       });
     case "anthropic":
       return anthropicProvider({
+        ...transport,
         apiKey: opts.apiKey,
         model: opts.model,
         effort:
@@ -143,6 +152,8 @@ export function createChatProvider(
       });
     case "openai-compat":
       return new OpenAICompatibleProvider({
+        ...transport,
+        provider: "openai-compat",
         baseUrl: normalizeOpenAICompatibleBaseUrl(baseUrl),
         apiKey: opts.apiKey,
         model: opts.model,

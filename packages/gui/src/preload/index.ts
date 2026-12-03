@@ -139,6 +139,12 @@ const bridge: Required<HertaBridge> = {
   getDeepSeekKeyStatus: () => ipcRenderer.invoke(CMD.getDeepSeekKeyStatus),
   setDeepSeekKey: (key) => ipcRenderer.invoke(CMD.setDeepSeekKey, key),
   clearDeepSeekKey: () => ipcRenderer.invoke(CMD.clearDeepSeekKey),
+  getProviderKeyStatus: (provider) =>
+    ipcRenderer.invoke(CMD.getProviderKeyStatus, provider),
+  setCatalogProviderKey: (provider, key) =>
+    ipcRenderer.invoke(CMD.setCatalogProviderKey, provider, key),
+  clearCatalogProviderKey: (provider) =>
+    ipcRenderer.invoke(CMD.clearCatalogProviderKey, provider),
   getActiveProvider: () => ipcRenderer.invoke(CMD.getActiveProvider),
   setActiveProvider: (type) => ipcRenderer.invoke(CMD.setActiveProvider, type),
   getProviderStatus: (type) => ipcRenderer.invoke(CMD.getProviderStatus, type),

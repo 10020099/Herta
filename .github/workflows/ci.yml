@@ -39,6 +39,8 @@ jobs:
       # process, the renderer, or the website lands green on main.
       - run: pnpm typecheck:apps
       - run: pnpm test
+      - name: test native voice packaging gates
+        run: node --test packages/gui/scripts/tts-packaging.test.mjs
       # Production bundles (audit 2026-07-13 T3.3): lint/typecheck/test never
       # exercised the real electron-vite/vite builds, so a bundler regression
       # or a packaging leak landed green on main.
@@ -89,15 +91,25 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm --filter @herta/gui build
-      # Voice clips are gitignored (HoYoverse-derived, outside the MIT grant)
-      # and absent in CI; a voiceless installer is allowed, so the gate
-      # downgrades to a warning instead of failing the build.
+      - name: test native voice packaging gates on Windows
+        run: node --test packages/gui/scripts/tts-packaging.test.mjs
+      - name: stage the Windows x64 neural-voice runtime
+        run: node packages/gui/scripts/stage-tts.mjs --win
+      - name: require the Windows x64 runtime (without the voice model)
+        run: node packages/gui/scripts/check-tts-payload.mjs --strict --expect sherpa-onnx-win-x64
+      # Prerecorded clips are gitignored (HoYoverse-derived, outside the MIT
+      # grant) and absent in CI. Keep this legacy payload check warning-only;
+      # the neural runtime above is required even without prerecorded clips.
       - run: node scripts/check-voice-payload.mjs --warn
         working-directory: packages/gui
       - run: node scripts/third-party-notices.mjs
         working-directory: packages/gui
-      - run: npx electron-builder --win --publish never
+      - run: npx electron-builder --win --x64 --publish never
         working-directory: packages/gui
+      - name: verify the packaged Windows runtime and load its DLLs
+        run: node packages/gui/scripts/check-win-tts-package.mjs
+      - name: synthesize speech with the packaged worker and verified model download
+        run: node packages/gui/scripts/smoke-win-tts.cjs
       - uses: actions/upload-artifact@v4
         with:
           name: Herta-Setup

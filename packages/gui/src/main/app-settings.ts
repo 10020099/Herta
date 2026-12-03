@@ -3,6 +3,13 @@ import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ProviderType, ThinkingEffort } from "@herta/app-server";
 import { writeFileAtomic } from "@herta/core";
+import {
+  type ModelRole,
+  normalizeModel,
+  type ProviderId,
+  providerOf,
+} from "@herta/providers/catalog";
+import type { ProviderConfig } from "./key-store.js";
 
 const PROVIDER_TYPES = [
   "deepseek",
@@ -134,11 +141,12 @@ export interface AppSettings {
    *  drives 板砖 (chat + tools). Absent = the built-in default (Pro for
    *  both). Read at bootstrap; restart-to-apply like the rows above. */
   readonly models?: {
-    readonly actor?: ModelChoice;
+    readonly actor?: string;
     /** Same two names as the actor since 2026-09 (the flash reads images;
      *  ADR 0048 §5b). Readers go through `normalizeModelChoice` — the file
      *  may still say `deepseek-v4-flash-vision-exp`. */
-    readonly backend?: ModelChoice;
+    readonly backend?: string;
+    readonly backendRouting?: "active" | "catalog";
   };
   /** Settings → Context: automatic-compaction threshold. */
   readonly compaction?: {
@@ -148,31 +156,107 @@ export interface AppSettings {
   readonly activeProvider?: ProviderType;
 }
 
-/**
- * The models and 板砖's effort the app runs with (ADR 0081): an env override
- * (the dev/lab knob) over Settings over the built-in default. One resolver
- * for the bootstrap and the live apply, so a change in Settings and a fresh
- * start can never disagree.
- */
+export const DEFAULT_ACTOR_MODEL = "deepseek-v4-pro";
+export const DEFAULT_BACKEND_MODEL = "deepseek-flash";
+
+export type KeyedProviders = (provider: ProviderId) => boolean;
+const ONLY_DEEPSEEK: KeyedProviders = (provider) => provider === "deepseek";
+
+export function chosenModel(
+  value: unknown,
+  role: ModelRole,
+  keyed: KeyedProviders,
+): string | undefined {
+  const model = normalizeModel(value, role);
+  return model !== undefined && keyed(providerOf(model)) ? model : undefined;
+}
+
+/** Fork defaults apply to the active provider, including arbitrary gateways. */
+export const PROVIDER_DEFAULTS: Record<
+  ProviderType,
+  {
+    baseUrl: string;
+    actorModel: string;
+    backendModel: string;
+    routerModel: string;
+  }
+> = {
+  deepseek: {
+    baseUrl: "https://api.deepseek.com",
+    actorModel: DEFAULT_ACTOR_MODEL,
+    backendModel: DEFAULT_BACKEND_MODEL,
+    routerModel: DEFAULT_BACKEND_MODEL,
+  },
+  openai: {
+    baseUrl: "https://api.openai.com/v1",
+    actorModel: "o3",
+    backendModel: "gpt-4o",
+    routerModel: "gpt-4o-mini",
+  },
+  anthropic: {
+    baseUrl: "https://api.anthropic.com",
+    actorModel: "claude-sonnet-5",
+    backendModel: "claude-sonnet-5",
+    routerModel: "claude-fable-5",
+  },
+  "openai-compat": {
+    baseUrl: "",
+    actorModel: "",
+    backendModel: "",
+    routerModel: "",
+  },
+};
+
+/** One resolver for boot, settings reads, and live apply. A model's name never
+ * opts a fork gateway into vendor routing. Only an explicit catalog selection
+ * overrides active-provider options; legacy DeepSeek selections still work. */
 export function effectiveModels(
   settings: AppSettings,
   env: NodeJS.ProcessEnv = process.env,
+  keyed: KeyedProviders = ONLY_DEEPSEEK,
+  config: Omit<ProviderConfig, "type" | "apiKey"> | null = null,
 ): {
   readonly actorModel: string;
   readonly backendModel: string;
-  readonly thinking: BackendThinking;
+  readonly backendRouting: "active" | "catalog";
+  readonly thinking: ThinkingEffort;
 } {
-  const thinking = settings.backend?.thinking;
+  const active = isProviderType(settings.activeProvider)
+    ? settings.activeProvider
+    : "deepseek";
+  const defaults = PROVIDER_DEFAULTS[active];
+  const explicitCatalog = settings.models?.backendRouting === "catalog";
+  const catalog =
+    explicitCatalog ||
+    (settings.models?.backendRouting !== "active" &&
+      active === "deepseek" &&
+      !config?.backendModel &&
+      !config?.baseUrl);
   return {
     actorModel:
-      env.HERTA_ACTOR_MODEL ??
-      normalizeModelChoice(settings.models?.actor) ??
-      "deepseek-v4-pro",
-    backendModel:
-      env.HERTA_BACKEND_MODEL ??
-      normalizeModelChoice(settings.models?.backend) ??
-      "deepseek-flash",
-    thinking: isBackendThinking(thinking) ? thinking : "high",
+      config?.actorModel ||
+      env.HERTA_ACTOR_MODEL ||
+      (active === "deepseek"
+        ? chosenModel(settings.models?.actor, "herta", keyed)
+        : undefined) ||
+      defaults.actorModel,
+    backendModel: catalog
+      ? (env.HERTA_BACKEND_MODEL ??
+        chosenModel(settings.models?.backend, "banzhuan", keyed) ??
+        DEFAULT_BACKEND_MODEL)
+      : config?.backendModel ||
+        env.HERTA_BACKEND_MODEL ||
+        (active === "deepseek"
+          ? normalizeModelChoice(settings.models?.backend)
+          : undefined) ||
+        defaults.backendModel,
+    backendRouting: catalog ? "catalog" : "active",
+    thinking:
+      !explicitCatalog && isThinkingEffort(config?.thinking)
+        ? config.thinking
+        : isBackendThinking(settings.backend?.thinking)
+          ? settings.backend.thinking
+          : "high",
   };
 }
 

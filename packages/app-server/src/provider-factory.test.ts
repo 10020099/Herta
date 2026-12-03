@@ -40,6 +40,7 @@ describe("createChatProvider", () => {
       apiKey: "sk-test",
       baseUrl: "https://gateway.example/v1",
     });
+    expect(chat.provider).toBe("openai-compat");
     expect(configuredBaseUrl(chat)).toBe("https://gateway.example/v1");
     expect(configuredBaseUrl(actor)).toBe("https://gateway.example/v1");
   });

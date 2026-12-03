@@ -98,6 +98,7 @@ import {
   createBackendStack,
   defaultWebClient,
   digestModelFrom,
+  liveBackendProvider,
   prepareBackendStack,
 } from "./session-wiring.js";
 import type { StagedImage } from "./staged-images.js";
@@ -2022,6 +2023,8 @@ export class SessionImpl implements Session {
      *  in Settings / onboarding takes effect on the next turn. Falls back to the
      *  static config key when omitted (tests). */
     deepSeekKey?: () => string;
+    catalogDeepSeekKey?: () => string;
+    providerKeys?: () => import("./types.js").OtherProviderKeys;
     /** Live getter for the user's PDF-picture transcription switch (from the
      *  host's holder, 2026-10-01). Absent = on (tests, the CLI). */
     transcribePdfPictures?: () => boolean;
@@ -2061,6 +2064,20 @@ export class SessionImpl implements Session {
     const deepSeekKey: () => string =
       opts.deepSeekKey ?? (() => config.providers.apiKey);
     const apiKey: ApiKey = deepSeekKey;
+    const catalogDeepSeekKey =
+      opts.catalogDeepSeekKey ??
+      (() =>
+        config.providers.deepseekApiKey ??
+        ((config.providers.type ?? "deepseek") === "deepseek"
+          ? deepSeekKey()
+          : ""));
+    const deepseekBaseUrl =
+      config.providers.catalogBaseUrls?.deepseek ??
+      ((config.providers.type ?? "deepseek") === "deepseek"
+        ? config.providers.baseUrl
+        : undefined);
+    const deepseekBase =
+      deepseekBaseUrl !== undefined ? { baseUrl: deepseekBaseUrl } : {};
     // Dev-only chaos/staging lever (see types.ts providers.baseUrl) — spread
     // into every turn-path provider construction so a chaos proxy sees the
     // actor, backend, and router/supervisor/title traffic alike.
@@ -2076,7 +2093,7 @@ export class SessionImpl implements Session {
       deps.providerOverrides?.review !== undefined
         ? reviewModelFrom(deps.providerOverrides.review)
         : deps.providerOverrides === undefined
-          ? defaultReviewModel(apiKey, baseUrl)
+          ? defaultReviewModel(catalogDeepSeekKey, deepseekBase)
           : null;
     const autoReviewer =
       reviewModel === null ? null : new AutoReviewer(reviewModel);
@@ -2092,37 +2109,47 @@ export class SessionImpl implements Session {
       (() => ({
         actorModel: config.providers.actorModel,
         backendModel: config.providers.backendModel,
+        ...(config.providers.backendRouting !== undefined
+          ? { backendRouting: config.providers.backendRouting }
+          : {}),
         ...(config.thinking !== undefined ? { thinking: config.thinking } : {}),
       }));
-    // One provider per model and effort, built when a dispatch first needs
-    // it; a run in flight keeps the one it started with. Built through the
-    // fork's provider factory (provider-factory.ts) so the live model applies
-    // to whichever provider the user configured.
-    let backendProviderKey = "";
-    let backendProviderBuilt: ProviderAdapter | null = null;
+    const providerKeys =
+      opts.providerKeys ??
+      (() => ({
+        ...(config.providers.anthropicApiKey !== undefined
+          ? { anthropic: config.providers.anthropicApiKey }
+          : {}),
+        ...(config.providers.openaiApiKey !== undefined
+          ? { openai: config.providers.openaiApiKey }
+          : {}),
+        ...(config.providers.geminiApiKey !== undefined
+          ? { gemini: config.providers.geminiApiKey }
+          : {}),
+      }));
+    const liveBackend = liveBackendProvider({
+      models,
+      providerKeys,
+      apiKey,
+      deepseekApiKey: catalogDeepSeekKey,
+      legacyType: config.providers.type ?? "deepseek",
+      legacyActorModel: config.providers.actorModel,
+      ...(config.anthropicOutputEffort !== undefined
+        ? { legacyAnthropicOutputEffort: config.anthropicOutputEffort }
+        : {}),
+      ...(config.providers.catalogBaseUrls !== undefined
+        ? { catalogBaseUrls: config.providers.catalogBaseUrls }
+        : {}),
+      ...baseUrl,
+    });
+    let offlineBackend: ProviderAdapter | null = null;
     const backendProvider = (): ProviderAdapter => {
       if (stubs?.backend !== undefined) return stubs.backend;
       if (stubs !== undefined) {
-        backendProviderBuilt ??= offlineChatProvider("backend");
-        return backendProviderBuilt;
+        offlineBackend ??= offlineChatProvider("backend");
+        return offlineBackend;
       }
-      const m = models();
-      const key = `${m.backendModel}|${m.thinking ?? ""}`;
-      if (backendProviderBuilt === null || key !== backendProviderKey) {
-        backendProviderBuilt = createChatProvider({
-          type: config.providers.type ?? "deepseek",
-          apiKey,
-          model: m.backendModel,
-          actorModel: m.actorModel,
-          ...(m.thinking !== undefined ? { thinking: m.thinking } : {}),
-          ...(config.anthropicOutputEffort !== undefined
-            ? { anthropicOutputEffort: config.anthropicOutputEffort }
-            : {}),
-          ...baseUrl,
-        });
-        backendProviderKey = key;
-      }
-      return backendProviderBuilt;
+      return liveBackend();
     };
 
     // 1. Backend stack (shared wiring — see session-wiring.ts). The
@@ -2211,7 +2238,7 @@ export class SessionImpl implements Session {
       // reaches the network, so it gets none.
       webClient:
         deps.providerOverrides === undefined
-          ? defaultWebClient(apiKey, baseUrl)
+          ? defaultWebClient(catalogDeepSeekKey, deepseekBase)
           : null,
       // The page the Trailblazer watches (ADR 0083), when the host has one.
       browser: opts.browser ?? null,

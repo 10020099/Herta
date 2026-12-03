@@ -28,6 +28,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { pinnedVersion, runtimeProblems } from "./tts-runtime.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const GUI_ROOT = resolve(HERE, "..");
@@ -68,30 +69,23 @@ if (modelEntry !== undefined) {
 }
 
 // ── the runtime should be staged ────────────────────────────────────────────
-const problems = [];
-if (!existsSync(STAGE_DIR)) {
-  problems.push(
-    `no staged native runtime at ${STAGE_DIR} — run: node scripts/stage-tts.mjs`,
+if (
+  EXPECT !== null &&
+  (EXPECT.length === 0 ||
+    EXPECT.some(
+      (name) =>
+        !/^sherpa-onnx-(?:win|darwin|linux)-(?:x64|arm64|ia32)$/.test(name),
+    ))
+) {
+  console.error(
+    "[tts-payload] ERROR: --expect needs comma-separated platform package names",
   );
-} else if (!existsSync(join(STAGE_DIR, "sherpa-onnx-node", "sherpa-onnx.js"))) {
-  problems.push("staged runtime has no sherpa-onnx-node");
-} else {
-  const addons = readdirSync(STAGE_DIR).filter((n) =>
-    existsSync(join(STAGE_DIR, n, "sherpa-onnx.node")),
-  );
-  if (addons.length === 0) {
-    problems.push("staged runtime has no platform addon (sherpa-onnx.node)");
-  }
-  if (EXPECT !== null && addons.sort().join(",") !== EXPECT.join(",")) {
-    console.error(
-      `\n[tts-payload] ERROR: the staged addons are [${addons.join(", ")}] but ` +
-        `this build needs exactly [${EXPECT.join(", ")}] — a runtime for another ` +
-        "platform cannot load. Re-stage with the matching flag " +
-        "(node scripts/stage-tts.mjs --win | --mac | --linux).\n",
-    );
-    process.exit(1);
-  }
+  process.exit(1);
 }
+const problems = runtimeProblems(STAGE_DIR, pinnedVersion(GUI_ROOT), EXPECT);
+// An explicit expected platform is a gate, including when the entire runtime
+// or wrapper is absent. Previously those branches silently passed without strict.
+const REQUIRED = STRICT || EXPECT !== null;
 
 // ── the clone's reference (ADR 0062) — a notice, never a failure ──────────
 const REFERENCE = resolve(
@@ -116,7 +110,7 @@ if (problems.length === 0) {
   process.exit(0);
 }
 
-const label = STRICT ? "ERROR" : "NOTICE";
+const label = REQUIRED ? "ERROR" : "NOTICE";
 console.error(
   `\n[tts-payload] ${label}: this build will ship WITHOUT the voice runtime.`,
 );
@@ -126,4 +120,4 @@ console.error(
     "  the Settings → Voice model row says the runtime is missing.\n" +
     "  To include it: node scripts/stage-tts.mjs  (see ADR 0042 §5)\n",
 );
-process.exit(STRICT ? 1 : 0);
+process.exit(REQUIRED ? 1 : 0);

@@ -63,6 +63,8 @@ import type {
   CreateSessionOpts,
   ListSessionsOpts,
   OpenSessionOpts,
+  OtherProvider,
+  OtherProviderKeys,
   RenameSessionResult,
   Session,
   SessionExportSource,
@@ -95,6 +97,8 @@ class SessionHostImpl implements SessionHost {
    *  (no-key onboarding / Settings). Each session reads it through a getter, so
    *  a change takes effect on the NEXT turn with no restart. */
   private readonly keyHolder: { current: string };
+  private readonly deepseekKeyHolder: { current: string };
+  private readonly providerKeysHolder: { current: OtherProviderKeys };
   /** The user's PDF-picture transcription switch (2026-10-01), live the same
    *  way as the key: each session reads it at every attach. On until a host
    *  says otherwise — the CLI never does. */
@@ -125,10 +129,33 @@ class SessionHostImpl implements SessionHost {
 
   constructor(private readonly config: AppServerConfig) {
     this.keyHolder = { current: config.providers.apiKey };
+    this.deepseekKeyHolder = {
+      current:
+        config.providers.deepseekApiKey ??
+        ((config.providers.type ?? "deepseek") === "deepseek"
+          ? config.providers.apiKey
+          : ""),
+    };
+    this.providerKeysHolder = {
+      current: {
+        ...(config.providers.anthropicApiKey !== undefined
+          ? { anthropic: config.providers.anthropicApiKey }
+          : {}),
+        ...(config.providers.openaiApiKey !== undefined
+          ? { openai: config.providers.openaiApiKey }
+          : {}),
+        ...(config.providers.geminiApiKey !== undefined
+          ? { gemini: config.providers.geminiApiKey }
+          : {}),
+      },
+    };
     this.modelsHolder = {
       current: {
         actorModel: config.providers.actorModel,
         backendModel: config.providers.backendModel,
+        ...(config.providers.backendRouting !== undefined
+          ? { backendRouting: config.providers.backendRouting }
+          : {}),
         ...(config.thinking !== undefined ? { thinking: config.thinking } : {}),
       },
     };
@@ -235,7 +262,7 @@ class SessionHostImpl implements SessionHost {
       // FIRST, before the listing and the transcript reads below — they ran
       // on the main thread for a pass that could not happen (dream review
       // 2026-09-22, finding 11).
-      if (this.keyHolder.current.trim() === "") return false;
+      if (this.deepseekKeyHolder.current.trim() === "") return false;
       const dreamCfg = resolveDreamConfig(this.config.dream);
       const since = this.lastDreamPassAtMs() ?? 0;
       const newRecords: TerminalRecord[] = [];
@@ -266,9 +293,9 @@ class SessionHostImpl implements SessionHost {
    */
   private async runDreamPassDetached(): Promise<void> {
     try {
-      // Dream uses the SAME live key as chat (the live holder, seeded from the
-      // secure store), not any external env/file source. No key → skip silently.
-      const key = this.keyHolder.current.trim();
+      // Dream uses its own live DeepSeek credential from the secure store.
+      // An active provider from another vendor must never supply this key.
+      const key = this.deepseekKeyHolder.current.trim();
       if (key === "" || this.dreamAbort.signal.aborted) {
         // No key configured, or the host is gone — skip silently. D4: no throw.
         return;
@@ -406,7 +433,17 @@ class SessionHostImpl implements SessionHost {
    *  no restart. Pass "" to clear (the next submit then re-prompts via
    *  `needsKey`). Persistence is the caller's job (key-store). */
   setDeepSeekKey(key: string): void {
-    this.keyHolder.current = key;
+    this.deepseekKeyHolder.current = key;
+    if ((this.config.providers.type ?? "deepseek") === "deepseek")
+      this.keyHolder.current = key;
+  }
+
+  setProviderKey(provider: OtherProvider, key: string): void {
+    this.providerKeysHolder.current = {
+      ...this.providerKeysHolder.current,
+      [provider]: key,
+    };
+    if (this.config.providers.type === provider) this.keyHolder.current = key;
   }
 
   /** Update the PDF-picture transcription switch (Settings, 2026-10-01). The
@@ -562,6 +599,8 @@ class SessionHostImpl implements SessionHost {
       isDefaultWorkspace: opts.backendWorkspace === undefined,
       config: this.config,
       deepSeekKey: () => this.keyHolder.current,
+      catalogDeepSeekKey: () => this.deepseekKeyHolder.current,
+      providerKeys: () => this.providerKeysHolder.current,
       transcribePdfPictures: () => this.pdfTranscriptsHolder.current,
       composerPredictions: () => this.predictionsHolder.current,
       models: () => this.modelsHolder.current,
@@ -640,6 +679,8 @@ class SessionHostImpl implements SessionHost {
       isDefaultWorkspace,
       config: this.config,
       deepSeekKey: () => this.keyHolder.current,
+      catalogDeepSeekKey: () => this.deepseekKeyHolder.current,
+      providerKeys: () => this.providerKeysHolder.current,
       transcribePdfPictures: () => this.pdfTranscriptsHolder.current,
       composerPredictions: () => this.predictionsHolder.current,
       models: () => this.modelsHolder.current,

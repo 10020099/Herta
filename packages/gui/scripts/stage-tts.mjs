@@ -35,11 +35,13 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
 } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { packageProblems, runtimeProblems } from "./tts-runtime.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const GUI_ROOT = resolve(HERE, "..");
@@ -98,43 +100,86 @@ function fail(msg) {
 /**
  * The real directory of an installed package, or null. Walks up from the GUI
  * package so both the workspace root and any nested `node_modules` are seen;
- * `statSync` follows the pnpm symlink to the real `.pnpm` directory.
+ * Only the exact pin is usable: the wrapper's optionalDependencies use ^,
+ * so a frozen install can contain newer native packages than the wrapper.
  */
 function findPackage(name) {
+  const wrapper = join(GUI_ROOT, "node_modules", "sherpa-onnx-node");
   const roots = [
+    join(CACHE_DIR, name, "node_modules", name),
     join(CACHE_DIR, "node_modules", name),
     join(GUI_ROOT, "node_modules", name),
     join(REPO_ROOT, "node_modules", name),
+    ...(existsSync(wrapper)
+      ? [join(dirname(realpathSync(wrapper)), name)]
+      : []),
+    join(
+      REPO_ROOT,
+      "node_modules",
+      ".pnpm",
+      `${name}@${VERSION}`,
+      "node_modules",
+      name,
+    ),
   ];
-  for (const r of roots) {
-    if (existsSync(join(r, "package.json"))) return r;
+  for (const root of roots) {
+    const manifest = join(root, "package.json");
+    if (!existsSync(manifest)) continue;
+    const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+    if (pkg.name === name && pkg.version === VERSION) return root;
+    console.log(
+      `[stage-tts] ignoring ${pkg.name}@${pkg.version}; need ${name}@${VERSION}`,
+    );
   }
-  // pnpm's virtual store, where the platform package sits beside the wrapper.
-  const store = join(REPO_ROOT, "node_modules", ".pnpm");
-  const direct = join(store, `${name}@${VERSION}`, "node_modules", name);
-  if (existsSync(join(direct, "package.json"))) return direct;
   return null;
 }
 
 /** Fetch a platform package npm refused to install here (cross-arch build). */
 function fetchPackage(name) {
   console.log(`[stage-tts] fetching ${name}@${VERSION} (not installed here)`);
-  mkdirSync(CACHE_DIR, { recursive: true });
+  // Separate prefixes prevent npm --no-save from pruning a previously fetched
+  // architecture while staging both macOS packages in the same invocation.
+  const prefix = join(CACHE_DIR, name);
+  mkdirSync(prefix, { recursive: true });
   try {
-    execFileSync(
-      process.platform === "win32" ? "npm.cmd" : "npm",
-      [
-        "install",
-        "--force", // the package's own os/cpu fields exclude this host
-        "--no-save",
-        "--no-audit",
-        "--no-fund",
-        "--prefix",
-        CACHE_DIR,
-        `${name}@${VERSION}`,
-      ],
-      { stdio: "inherit" },
-    );
+    const args = [
+      "install",
+      "--global=false",
+      "--force", // the package's own os/cpu fields exclude this host
+      "--ignore-scripts",
+      "--package-lock=false",
+      "--no-save",
+      "--no-audit",
+      "--no-fund",
+      "--prefix",
+      prefix,
+      `${name}@${VERSION}`,
+    ];
+    // execFileSync cannot execute npm.cmd directly on Windows (EINVAL).
+    // Invoke npm's JS entry with Node instead; spaces need no shell quoting.
+    const npmCli = [
+      process.env.npm_execpath,
+      join(
+        dirname(process.execPath),
+        "node_modules",
+        "npm",
+        "bin",
+        "npm-cli.js",
+      ),
+      resolve(
+        dirname(process.execPath),
+        "../lib/node_modules/npm/bin/npm-cli.js",
+      ),
+    ].find((path) => path?.endsWith("npm-cli.js") && existsSync(path));
+    if (npmCli !== undefined) {
+      execFileSync(process.execPath, [npmCli, ...args], { stdio: "inherit" });
+    } else if (process.platform !== "win32") {
+      execFileSync("npm", args, { stdio: "inherit" });
+    } else {
+      throw new Error(
+        "cannot locate npm-cli.js beside Node; install Node with npm",
+      );
+    }
   } catch (err) {
     fail(`could not fetch ${name}@${VERSION}: ${err.message}`);
   }
@@ -145,19 +190,8 @@ function fetchPackage(name) {
 }
 
 function verifyPackage(name, dir) {
-  const pj = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-  if (pj.version !== VERSION) {
-    fail(
-      `${name} is ${pj.version} but sherpa-onnx-node is pinned at ${VERSION} — ` +
-        "the addon and its wrapper must be the same build",
-    );
-  }
-  if (
-    name !== "sherpa-onnx-node" &&
-    !existsSync(join(dir, "sherpa-onnx.node"))
-  ) {
-    fail(`${name} has no sherpa-onnx.node — the addon is missing`);
-  }
+  const problems = packageProblems(name, dir, VERSION);
+  if (problems.length > 0) fail(problems.join("\n  - "));
 }
 
 function bytes(dir) {
@@ -183,6 +217,7 @@ if (CHECK_ONLY) {
     const dir = findPackage(name);
     console.log(`[stage-tts] ${name}: ${dir ?? "MISSING"}`);
     if (dir === null) missing += 1;
+    else verifyPackage(name, dir);
   }
   const staged = existsSync(STAGE_DIR);
   console.log(
@@ -191,9 +226,9 @@ if (CHECK_ONLY) {
   process.exit(missing > 0 ? 1 : 0);
 }
 
-rmSync(STAGE_DIR, { recursive: true, force: true });
-mkdirSync(STAGE_DIR, { recursive: true });
-
+// Resolve and verify every source before replacing an existing stage. A failed
+// download must not destroy the last complete runtime on the shared tree.
+const sources = [];
 for (const name of wanted) {
   let dir = findPackage(name);
   if (dir === null) {
@@ -205,6 +240,12 @@ for (const name of wanted) {
     dir = fetchPackage(name);
   }
   verifyPackage(name, dir);
+  sources.push({ name, dir });
+}
+
+rmSync(STAGE_DIR, { recursive: true, force: true });
+mkdirSync(STAGE_DIR, { recursive: true });
+for (const { name, dir } of sources) {
   // `dereference` is the point: pnpm hands back symlinks, and the packaged
   // app must contain real files.
   cpSync(dir, join(STAGE_DIR, name), {
@@ -224,6 +265,8 @@ for (const name of wanted) {
   console.log(`[stage-tts] staged ${name} from ${dir}`);
 }
 
+const problems = runtimeProblems(STAGE_DIR, VERSION, wanted.slice(1));
+if (problems.length > 0) fail(problems.join("\n  - "));
 console.log(
   `[stage-tts] OK — ${(bytes(STAGE_DIR) / 1e6).toFixed(1)} MB in ${STAGE_DIR}`,
 );

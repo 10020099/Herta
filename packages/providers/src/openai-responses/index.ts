@@ -207,10 +207,12 @@ function postResponses(
   apiKey: ApiKey,
   body: unknown,
   signal: AbortSignal,
+  transport: { fetchImpl?: typeof fetch; maxRetries?: number } = {},
 ): Promise<Response> {
   return postJsonWithRetry(
     {
       url: `${baseUrl.replace(/\/$/, "")}/responses`,
+      ...transport,
       apiKey,
     },
     JSON.stringify(body),
@@ -341,6 +343,7 @@ export interface OpenAIResponsesOpts {
   temperature?: number;
   maxTokens?: number;
   fetchImpl?: typeof fetch;
+  maxRetries?: number;
 }
 
 export class OpenAIResponsesProvider implements ProviderAdapter {
@@ -362,6 +365,7 @@ export class OpenAIResponsesProvider implements ProviderAdapter {
       this.opts.apiKey,
       body,
       signal,
+      { fetchImpl: this.opts.fetchImpl, maxRetries: this.opts.maxRetries },
     );
     if (res.body === null) {
       throw new ProviderError({
@@ -384,6 +388,7 @@ export interface OpenAIResponsesCompletionOpts {
   temperature?: number;
   maxTokens?: number;
   fetchImpl?: typeof fetch;
+  maxRetries?: number;
 }
 
 /**
@@ -428,7 +433,10 @@ export class OpenAIResponsesCompletionProvider
       body.reasoning = { effort: this.opts.effort };
     }
 
-    const res = await postResponses(baseUrl, this.opts.apiKey, body, signal);
+    const res = await postResponses(baseUrl, this.opts.apiKey, body, signal, {
+      fetchImpl: this.opts.fetchImpl,
+      maxRetries: this.opts.maxRetries,
+    });
     if (res.body === null) {
       throw new ProviderError({
         code: "sse",

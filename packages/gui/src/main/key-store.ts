@@ -37,13 +37,14 @@ import { app, safeStorage } from "electron";
  */
 
 /** Every secret this store owns: one per provider type, plus the voice keys. */
-export type SecretName = ProviderType | "minimax" | "minimax-plan";
+export type SecretName = ProviderType | "gemini" | "minimax" | "minimax-plan";
 
 const SECRET_NAMES: readonly string[] = [
   "deepseek",
   "openai",
   "anthropic",
   "openai-compat",
+  "gemini",
   "minimax",
   "minimax-plan",
 ];
@@ -450,6 +451,18 @@ export function getProviderStatus(type: ProviderType): ProviderStatus {
   return { type, set, hint, encrypted, ...common };
 }
 
+/** Saved non-secret options remain available even while the key is absent. */
+export function readProviderOptions(
+  type: ProviderType,
+): Omit<ProviderConfig, "type" | "apiKey"> {
+  const {
+    type: _type,
+    apiKey: _key,
+    ...options
+  } = readConfigFile()[type] ?? {};
+  return options;
+}
+
 /** Get the full provider config (including raw key — main process only). */
 export function readProviderConfig(type: ProviderType): ProviderConfig | null {
   const configs = readConfigFile();
@@ -505,18 +518,21 @@ export function setProviderKey(
 ): { encrypted: boolean } {
   const { encrypted } = setSecret(type, key);
   const configs = readConfigFile();
-  configs[type] = {
-    type,
-    apiKey: "", // key is stored separately in encrypted files
-    ...(opts?.baseUrl ? { baseUrl: opts.baseUrl } : {}),
-    ...(opts?.actorModel ? { actorModel: opts.actorModel } : {}),
-    ...(opts?.backendModel ? { backendModel: opts.backendModel } : {}),
-    ...(opts?.routerModel ? { routerModel: opts.routerModel } : {}),
-    ...(opts?.thinking ? { thinking: opts.thinking } : {}),
-    ...(opts?.anthropicOutputEffort
-      ? { anthropicOutputEffort: opts.anthropicOutputEffort }
-      : {}),
-  };
+  configs[type] =
+    opts === undefined
+      ? { ...configs[type], type, apiKey: "" }
+      : {
+          type,
+          apiKey: "", // key is stored separately in encrypted files
+          ...(opts?.baseUrl ? { baseUrl: opts.baseUrl } : {}),
+          ...(opts?.actorModel ? { actorModel: opts.actorModel } : {}),
+          ...(opts?.backendModel ? { backendModel: opts.backendModel } : {}),
+          ...(opts?.routerModel ? { routerModel: opts.routerModel } : {}),
+          ...(opts?.thinking ? { thinking: opts.thinking } : {}),
+          ...(opts?.anthropicOutputEffort
+            ? { anthropicOutputEffort: opts.anthropicOutputEffort }
+            : {}),
+        };
   writeConfigFile(configs);
   return { encrypted };
 }

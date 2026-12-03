@@ -40,6 +40,10 @@ asarUnpack:
 # Electron's Node, so it needs no rebuild against Electron's headers.
 npmRebuild: false
 
+# Gate the actual Windows resources after extraResources copying, including
+# local dist builds: a source-stage check cannot prove the installer has DLLs.
+afterPack: ./scripts/check-win-tts-package.mjs
+
 # Electron fuses (owner 2026-11-16, with the Electron 43.8.10 upgrade): each
 # turns off a way to run code in this app that the app itself never uses.
 # What it relies on was checked first:

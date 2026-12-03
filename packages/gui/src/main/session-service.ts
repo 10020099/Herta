@@ -52,12 +52,13 @@ import {
 } from "./app-global-settings.js";
 import {
   dreamEnabled,
-  isBackendThinking,
+  effectiveModels,
   isCompactionLevel,
   isProviderType,
   isThinkingEffort,
-  normalizeModelChoice,
+  PROVIDER_DEFAULTS,
   readAppSettings,
+  readAppSettingsSync,
 } from "./app-settings.js";
 import { registerAttachmentHandlers } from "./attachment-ipc.js";
 import {
@@ -73,8 +74,16 @@ import {
   type ProviderConfig,
   readDeepSeekKeyPlain,
   readProviderConfig,
+  readProviderOptions,
 } from "./key-store.js";
 import { shrinkPictureWithNativeImage } from "./picture-shrink.js";
+import {
+  catalogBaseUrls,
+  keyedBy,
+  type ProviderKeys,
+  providerSettingsFingerprint,
+  storedProviderKeys,
+} from "./provider-keys.js";
 import { createSessionActivation } from "./session-activation.js";
 import {
   isSafeSessionId,
@@ -166,7 +175,9 @@ export function countsAsUserActivity(channel: string): boolean {
   // Every settings WRITE is a choice the user just made; the reads are the
   // panes loading and are not.
   return (
-    USER_ACTION_CHANNELS.has(channel) || channel.startsWith("settings:set")
+    USER_ACTION_CHANNELS.has(channel) ||
+    channel.startsWith("settings:set") ||
+    channel.startsWith("settings:clear")
   );
 }
 
@@ -254,41 +265,6 @@ export function apiKeyForProvider(
   return provider === "deepseek" ? deepseekKey : "";
 }
 
-const PROVIDER_DEFAULTS: Record<
-  ProviderType,
-  {
-    baseUrl: string;
-    actorModel: string;
-    backendModel: string;
-    routerModel: string;
-  }
-> = {
-  deepseek: {
-    baseUrl: "https://api.deepseek.com",
-    actorModel: "deepseek-v4-pro",
-    backendModel: "deepseek-flash",
-    routerModel: "deepseek-flash",
-  },
-  openai: {
-    baseUrl: "https://api.openai.com/v1",
-    actorModel: "o3",
-    backendModel: "gpt-4o",
-    routerModel: "gpt-4o-mini",
-  },
-  anthropic: {
-    baseUrl: "https://api.anthropic.com",
-    actorModel: "claude-sonnet-5",
-    backendModel: "claude-sonnet-5",
-    routerModel: "claude-fable-5",
-  },
-  "openai-compat": {
-    baseUrl: "",
-    actorModel: "",
-    backendModel: "",
-    routerModel: "",
-  },
-};
-
 export async function buildConfig(
   cwd: string,
   home: string,
@@ -311,6 +287,7 @@ export async function buildConfig(
   // utilityProcess. Absent → sessions run the paced text reveal, exactly as
   // before.
   speechSynthesizer?: SpeechSynthesizer,
+  providerKeys: ProviderKeys = storedProviderKeys(),
 ): Promise<AppServerConfig> {
   // The GUI reads the DeepSeek key from the encrypted secure store ONLY — no
   // env var, no legacy `deepseek-api-key.txt`. So "No key set" is honest: when
@@ -328,49 +305,52 @@ export async function buildConfig(
     : "deepseek";
   // Read the active provider's full config.
   const providerConfig: ProviderConfig | null =
-    activeProvider === "deepseek"
-      ? { apiKey: deepseekApiKey, type: "deepseek" }
-      : readProviderConfig(activeProvider);
+    readProviderConfig(activeProvider);
   const dirs = defaultDirsFor({ workspaceRoot: cwd, homedir: home });
   // Dream: read the persisted enable flag (Settings → Dream). Restart-to-apply —
   // this is the whole apply path; the trigger reads config.dream at bootstrap.
-  const settings = await readAppSettings(cwd);
-  const backendThinking = settings.backend?.thinking;
-  // Per-provider settings are persisted JSON, so validate before they reach
-  // provider adapters just like renderer IPC options.
-  const providerThinking = isThinkingEffort(providerConfig?.thinking)
-    ? providerConfig.thinking
-    : undefined;
+  const settings = appSettings;
+  const options = readProviderOptions(activeProvider);
+  const live = effectiveModels(
+    settings,
+    process.env,
+    keyedBy(providerKeys),
+    options,
+  );
   const anthropicOutputEffort =
     activeProvider === "anthropic" &&
-    isThinkingEffort(providerConfig?.anthropicOutputEffort)
-      ? providerConfig.anthropicOutputEffort
+    isThinkingEffort(options.anthropicOutputEffort)
+      ? options.anthropicOutputEffort
       : "medium";
 
   // Resolve provider-specific defaults.
   const defaults = PROVIDER_DEFAULTS[activeProvider];
   // Base URL: provider config > dev env knob > provider default.
   const baseUrl =
-    providerConfig?.baseUrl ??
-    (devBaseUrl !== undefined && devBaseUrl !== "" ? devBaseUrl : undefined) ??
+    options.baseUrl ||
+    (activeProvider === "deepseek" && devBaseUrl ? devBaseUrl : undefined) ||
     defaults.baseUrl;
 
-  const actorModel: string =
-    providerConfig?.actorModel ??
-    process.env.HERTA_ACTOR_MODEL ??
-    normalizeModelChoice(settings.models?.actor) ??
-    defaults.actorModel;
-  const backendModel: string =
-    providerConfig?.backendModel ??
-    process.env.HERTA_BACKEND_MODEL ??
-    normalizeModelChoice(settings.models?.backend) ??
-    defaults.backendModel;
+  const { actorModel, backendModel, backendRouting } = live;
+  const baseUrls = catalogBaseUrls();
+  if (!baseUrls.deepseek && devBaseUrl) baseUrls.deepseek = devBaseUrl;
+  const catalogKeys = {
+    ...(providerKeys.anthropic?.trim()
+      ? { anthropicApiKey: providerKeys.anthropic.trim() }
+      : {}),
+    ...(providerKeys.openai?.trim()
+      ? { openaiApiKey: providerKeys.openai.trim() }
+      : {}),
+    ...(providerKeys.gemini?.trim()
+      ? { geminiApiKey: providerKeys.gemini.trim() }
+      : {}),
+  };
   // Provider defaults supply an explicit router model where one exists. For
   // third-party OpenAI-compatible services it is intentionally absent, so use
   // the chosen backend model rather than sending `model: ""` on mood-routing,
   // recap and title requests.
   const routerModel: string =
-    providerConfig?.routerModel ?? (defaults.routerModel || backendModel);
+    options.routerModel || defaults.routerModel || backendModel;
 
   return {
     workspaceRoot: cwd,
@@ -390,18 +370,25 @@ export async function buildConfig(
       // Never fall back to the DeepSeek secret for another provider: a missing
       // key must stay empty, not send a different vendor's credential to this
       // provider's endpoint (security review, 2026-11-27).
-      apiKey: apiKeyForProvider(activeProvider, deepseekApiKey, providerConfig),
+      apiKey:
+        activeProvider === "deepseek"
+          ? deepseekApiKey
+          : apiKeyForProvider(activeProvider, deepseekApiKey, providerConfig),
       actorModel,
       backendModel,
+      backendRouting,
       routerModel,
+      deepseekApiKey,
+      ...catalogKeys,
+      ...(Object.keys(baseUrls).length > 0
+        ? { catalogBaseUrls: baseUrls }
+        : {}),
       ...(baseUrl ? { baseUrl } : {}),
     },
     // Backend reasoning effort — supports all three major providers' "max" mode.
     // isBackendThinking guards a hand-edited settings.json: an off-enum value
     // falls back to the default instead of reaching the API.
-    thinking:
-      providerThinking ??
-      (isBackendThinking(backendThinking) ? backendThinking : "high"),
+    thinking: live.thinking,
     anthropicOutputEffort,
     // Five automatic-compaction strategies. Hand-edited / old settings fall
     // back to the balanced default: standard (600K of the 1M actor window).
@@ -634,6 +621,7 @@ export function createSessionService(
   hooks: SessionServiceHooks = {},
 ): SessionService {
   let host: SessionHost | null = null;
+  let providerSettingsAtBoot: string | null = null;
   /** The Dream flag the running host was built with (the Settings pane's
    *  restart note compares against it); undefined before bootstrap. */
   let dreamRunning: boolean | undefined;
@@ -1030,6 +1018,11 @@ export function createSessionService(
       host: () => host,
       workspaceRoot: appWorkspaceRoot,
       dreamRunning: () => dreamRunning,
+      providerRestartRequired: () =>
+        host !== null &&
+        providerSettingsAtBoot !== null &&
+        providerSettingsFingerprint(readAppSettingsSync(appWorkspaceRoot())) !==
+          providerSettingsAtBoot,
       voice: voice.settings,
     });
     flow.register(handle);
@@ -1147,6 +1140,9 @@ export function createSessionService(
         workspaceRoot,
         settings: startupSettings,
       });
+      providerSettingsAtBoot = providerSettingsFingerprint(
+        readAppSettingsSync(workspaceRoot),
+      );
       const config = await buildConfig(
         workspaceRoot,
         homedir(),
