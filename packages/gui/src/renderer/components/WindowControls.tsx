@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useHertaBridge } from "../context/HertaBridgeContext.js";
 import { useT } from "../i18n/LocaleProvider.js";
+import { useRoomCaption } from "./Room/room-store.js";
 
 const MinimizeIcon = (): JSX.Element => (
   <svg width="11" height="11" viewBox="0 0 11 11" aria-hidden="true">
@@ -95,6 +96,10 @@ export function WindowControls(): JSX.Element | null {
   const t = useT();
   const { bridge } = useHertaBridge();
   const [maximized, setMaximized] = useState(false);
+  const room = useRoomCaption();
+  const [hover, setHover] = useState(false);
+  const [focusIn, setFocusIn] = useState(false);
+  const hidden = room.covered && !room.shown && !hover && !focusIn;
 
   useEffect(() => {
     let alive = true;
@@ -116,7 +121,18 @@ export function WindowControls(): JSX.Element | null {
   if (bridge.platform === "darwin") return null;
 
   return (
-    <div className="window-controls">
+    <div
+      className={`window-controls${hidden ? " is-hidden" : ""}`}
+      data-testid="window-controls"
+      aria-hidden={hidden || undefined}
+      onPointerEnter={() => setHover(true)}
+      onPointerLeave={() => setHover(false)}
+      onFocusCapture={() => setFocusIn(true)}
+      onBlurCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+          setFocusIn(false);
+      }}
+    >
       <button
         type="button"
         className="window-controls__btn"

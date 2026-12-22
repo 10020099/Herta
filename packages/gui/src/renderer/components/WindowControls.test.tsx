@@ -1,11 +1,18 @@
 import { act, fireEvent, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { HertaBridgeProvider } from "../context/HertaBridgeContext.js";
 import { renderWithLocale } from "../i18n/test-util.js";
 import {
   createMockHertaBridge,
   type MockHertaBridgeOpts,
 } from "../ipc/mock-bridge.js";
+import {
+  CAPTION_LINGER_MS,
+  CAPTION_TAP_MS,
+  resetRoomStoreForTest,
+  roomEdge,
+  setRoomPhase,
+} from "./Room/room-store.js";
 import { WindowControls } from "./WindowControls.js";
 
 function setup(opts: MockHertaBridgeOpts = {}) {
@@ -60,5 +67,53 @@ describe("WindowControls", () => {
   it("renders nothing on macOS (native traffic lights remain)", () => {
     setup({ platform: "darwin" });
     expect(screen.queryByRole("button")).toBeNull();
+  });
+});
+
+describe("WindowControls over the room", () => {
+  afterEach(() => {
+    resetRoomStoreForTest();
+    vi.useRealTimers();
+  });
+  const box = () => screen.getByTestId("window-controls");
+
+  it("hides over the scene, reappears near its edge and restores on exit", () => {
+    vi.useFakeTimers();
+    setup();
+    act(() => setRoomPhase("shown", true));
+    expect(box()).toHaveClass("is-hidden");
+    expect(box()).toHaveAttribute("aria-hidden", "true");
+    act(() => roomEdge(true, false));
+    expect(box()).not.toHaveClass("is-hidden");
+    act(() => roomEdge(false, false));
+    act(() => vi.advanceTimersByTime(CAPTION_LINGER_MS + 1));
+    expect(box()).toHaveClass("is-hidden");
+    act(() => setRoomPhase("idle", false));
+    expect(box()).not.toHaveClass("is-hidden");
+    expect(box()).not.toHaveAttribute("aria-hidden");
+  });
+
+  it("keeps buttons reachable while hovered or focused, and after a top-edge tap", () => {
+    vi.useFakeTimers();
+    setup();
+    act(() => setRoomPhase("shown", true));
+    act(() => roomEdge(true, false));
+    fireEvent.pointerEnter(box());
+    act(() => roomEdge(false, false));
+    act(() => vi.advanceTimersByTime(CAPTION_LINGER_MS + 1));
+    expect(box()).not.toHaveClass("is-hidden");
+    fireEvent.pointerLeave(box());
+    expect(box()).toHaveClass("is-hidden");
+    act(() => roomEdge(true, false));
+    act(() => screen.getByRole("button", { name: "Minimize" }).focus());
+    act(() => roomEdge(false, false));
+    act(() => vi.advanceTimersByTime(CAPTION_LINGER_MS + 1));
+    expect(box()).not.toHaveClass("is-hidden");
+    act(() => screen.getByRole("button", { name: "Minimize" }).blur());
+    expect(box()).toHaveClass("is-hidden");
+    act(() => roomEdge(true, true));
+    expect(box()).not.toHaveClass("is-hidden");
+    act(() => vi.advanceTimersByTime(CAPTION_TAP_MS + 1));
+    expect(box()).toHaveClass("is-hidden");
   });
 });

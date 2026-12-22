@@ -3,3 +3,5 @@
 *.jpg binary
 *.gif binary
 *.ico binary
+# Vendored room engine files are verified byte-for-byte against their manifest.
+packages/gui/room/code/** -text

@@ -39,8 +39,10 @@ jobs:
       # process, the renderer, or the website lands green on main.
       - run: pnpm typecheck:apps
       - run: pnpm test
-      - name: test native voice packaging gates
-        run: node --test packages/gui/scripts/tts-packaging.test.mjs
+      - name: test native voice and room packaging gates
+        run: node --test packages/gui/scripts/tts-packaging.test.mjs packages/gui/scripts/room-packaging.test.mjs
+      - name: verify the vendored room engine and manifest
+        run: node packages/gui/scripts/room-code.mjs --check
       # Production bundles (audit 2026-07-13 T3.3): lint/typecheck/test never
       # exercised the real electron-vite/vite builds, so a bundler regression
       # or a packaging leak landed green on main.
@@ -91,8 +93,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm --filter @herta/gui build
-      - name: test native voice packaging gates on Windows
-        run: node --test packages/gui/scripts/tts-packaging.test.mjs
+      - name: test native voice and room packaging gates on Windows
+        run: node --test packages/gui/scripts/tts-packaging.test.mjs packages/gui/scripts/room-packaging.test.mjs
+      - name: fetch the exact room data from the pinned public release
+        run: node packages/gui/scripts/fetch-room-data.mjs
+      - name: require room code and complete scene data
+        run: |
+          node packages/gui/scripts/room-code.mjs --check
+          node packages/gui/scripts/stage-room-data.mjs --check
       - name: stage the Windows x64 neural-voice runtime
         run: node packages/gui/scripts/stage-tts.mjs --win
       - name: require the Windows x64 runtime (without the voice model)
@@ -108,6 +116,10 @@ jobs:
         working-directory: packages/gui
       - name: verify the packaged Windows runtime and load its DLLs
         run: node packages/gui/scripts/check-win-tts-package.mjs
+      - name: verify the packaged room code, data worker and every scene file
+        run: node packages/gui/scripts/check-win-room-package.mjs
+      - name: exercise the packaged room data worker under Electron
+        run: node packages/gui/scripts/smoke-win-room.cjs
       - name: synthesize speech with the packaged worker and verified model download
         run: node packages/gui/scripts/smoke-win-tts.cjs
       - uses: actions/upload-artifact@v4

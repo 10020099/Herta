@@ -10,6 +10,7 @@ import {
 import { runShortcut } from "../../lib/shortcut-registry.js";
 import { KeyCaps, useMacKeys } from "../common/KeyCaps.js";
 import { FlowIcon } from "../Flow/FlowPanel.js";
+import { ROOM_ICON_PATHS } from "../TopBar/icons.js";
 import { BanzhuanSettings } from "./BanzhuanSettings.js";
 import { ContextSettings } from "./ContextSettings.js";
 import { DreamSettings } from "./DreamSettings.js";
@@ -20,6 +21,7 @@ import { McpSettings } from "./McpSettings.js";
 import { ModelSettings } from "./ModelSettings.js";
 import { ProjectRulesSettings } from "./ProjectRulesSettings.js";
 import { ProviderSettings } from "./ProviderSettings.js";
+import { RoomSettingsPane } from "./RoomSettingsPane.js";
 import { primeSettings } from "./settings-snapshot.js";
 import { UpdateSettings } from "./UpdateSettings.js";
 import { VoiceSettings } from "./VoiceSettings.js";
@@ -79,6 +81,26 @@ const MoonIcon = (): JSX.Element => (
     aria-hidden="true"
   >
     <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
+  </svg>
+);
+
+// 离屏 (ADR 0090 §11): the top bar's own drawing, a small monitor on its
+// stand with the arrow that leaves it (`ROOM_ICON_PATHS`).
+const RoomNavIcon = (): JSX.Element => (
+  <svg
+    width="17"
+    height="17"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.6"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    {ROOM_ICON_PATHS.map((d) => (
+      <path key={d} d={d} />
+    ))}
   </svg>
 );
 
@@ -252,6 +274,13 @@ const GROUPS = [
         labelKey: "nav.flow" satisfies MessageKey,
         Icon: FlowIcon,
         Pane: FlowSettings,
+        rows: true,
+      },
+      {
+        key: "room",
+        labelKey: "nav.room" satisfies MessageKey,
+        Icon: RoomNavIcon,
+        Pane: RoomSettingsPane,
         rows: true,
       },
     ],

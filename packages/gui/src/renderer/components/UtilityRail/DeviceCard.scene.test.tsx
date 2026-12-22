@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HertaBridgeProvider } from "../../context/HertaBridgeContext.js";
 import { renderWithLocale } from "../../i18n/test-util.js";
 import { createMockHertaBridge } from "../../ipc/mock-bridge.js";
+import { resetRoomStoreForTest, setRoomPhase } from "../Room/room-store.js";
 import { DeviceCard, SCENE_PATIENCE_MS } from "./DeviceCard.js";
 import { resetDeviceSceneBackendForTest } from "./device-scene/capability.js";
 import { resetDeviceScenePrefForTest } from "./device-scene/device-scene-prefs.js";
@@ -61,10 +62,37 @@ describe("DeviceCard — what shows while the 3D scene builds (ADR 0057 §2.13)"
     // No automatic RTL cleanup here: a card left mounted keeps re-rendering
     // the mock and steals `latest.onLive` from the next test's card.
     cleanup();
+    resetRoomStoreForTest();
     vi.useRealTimers();
     resetDeviceScenePrefForTest();
     resetDeviceSceneBackendForTest();
     clearFrostForTest();
+  });
+
+  it("unmounts the GPU scene under the room and rebuilds behind frost on return", async () => {
+    const mock = createMockHertaBridge({ deviceSceneResult: true });
+    const { container } = renderWithLocale(
+      <HertaBridgeProvider bridge={mock.bridge}>
+        <DeviceCard />
+      </HertaBridgeProvider>,
+    );
+    await act(async () => {
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(IDLE_MOUNT_SETTLE_MS);
+    });
+    expect(container.querySelector(".device-scene-canvas")).not.toBeNull();
+    act(() => latest.onLive?.(true));
+    expect(sceneAttr(container)).toBe("live");
+    act(() => setRoomPhase("shown", true));
+    expect(container.querySelector(".device-scene-canvas")).toBeNull();
+    act(() => setRoomPhase("idle", false));
+    expect(container.querySelector(".device-scene-canvas")).not.toBeNull();
+    expect(sceneAttr(container)).toBe("pending");
+    expect(container.querySelector("img.device-frost")).not.toBeNull();
+    act(() => latest.onLive?.(true));
+    expect(sceneAttr(container)).toBe("live");
   });
 
   it("with a stored picture of the scene, the glass is that picture and the flat art is not shown; the scene's snapshot stores the next one per theme", async () => {

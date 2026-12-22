@@ -8,6 +8,7 @@ import {
 import { useT } from "../../i18n/LocaleProvider.js";
 import { isRepeatClick } from "../../lib/repeat-click.js";
 import { runShortcut, useShortcut } from "../../lib/shortcut-registry.js";
+import { RoomButton, useRoomButtonShown } from "../Room/RoomButton.js";
 import { TitleText } from "../TitleText.js";
 import { Tooltip } from "../Tooltip/Tooltip.js";
 import {
@@ -147,6 +148,7 @@ export function TopBar(props: TopBarProps): JSX.Element {
     }),
     shallowEqualObjects,
   );
+  const roomShown = useRoomButtonShown();
   return (
     <div className="topbar" data-testid="topbar">
       <Tooltip
@@ -225,6 +227,7 @@ export function TopBar(props: TopBarProps): JSX.Element {
           here, so the bar runs to the window's edge (`.app.is-mac .topbar`).
           A session's page: shown only with one open, on the desktop. */}
       {(props.flow !== undefined ||
+        roomShown ||
         (sessionId !== null && bridge.pageShow !== undefined)) && (
         <span className="topbar-spacer" />
       )}
@@ -270,6 +273,7 @@ export function TopBar(props: TopBarProps): JSX.Element {
           </button>
         </Tooltip>
       )}
+      <RoomButton />
     </div>
   );
 }

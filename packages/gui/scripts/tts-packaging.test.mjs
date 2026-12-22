@@ -447,7 +447,10 @@ test("Windows CI stages, strictly checks, and verifies packages before uploading
     join(HERE, "..", "electron-builder.yml"),
     "utf8",
   );
-  assert.match(builder, /afterPack: \.\/scripts\/check-win-tts-package\.mjs/);
+  assert.match(builder, /afterPack: \.\/scripts\/check-win-package\.mjs/);
+  const hook = readFileSync(join(HERE, "check-win-package.mjs"), "utf8");
+  assert.match(hook, /checkWindowsTtsPackage\(resources\)/);
+  assert.match(hook, /checkWindowsRoomPackage\(resources\)/);
   assert.match(builder, /- "!node_modules\/\*\*"/);
   assert.match(
     builder,

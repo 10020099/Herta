@@ -7,6 +7,8 @@ out/
 # staged neural-voice native runtime (scripts/stage-tts.mjs build artifact,
 # ~23 MB/arch; produced by every dist script, never committed)
 /packages/gui/tts-runtime/
+# Room scene data are staged from a hash-pinned upstream release, never in git.
+/packages/gui/room-data/
 .herta/
 .claude/
 coverage/

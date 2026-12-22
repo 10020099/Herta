@@ -30,6 +30,8 @@ export const OVERLAY_Z = {
    *  card, which still draws above it, and under every dialog. */
   flow: 30,
   approval: 40,
+  /** The room covers the app; Settings and the shortcut sheet open above it. */
+  room: 45,
   settings: 60,
   keyPrompt: 60,
   lightbox: 64,

@@ -4,10 +4,13 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { createMockHertaBridge, withSetting } from "./ipc/mock-bridge.js";
+import { releaseLaunch } from "./lib/launch-gate.js";
+import { withRoom } from "./test-utils/room-bridge.js";
 
 vi.mock("./components/Opening/pick-opening-segment.js", () => ({
   // Never-resolving loader: the splash overlay mounts (empty) but does not
@@ -71,6 +74,71 @@ describe("App", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     act(() => mock.emitOpenSettings());
     await waitFor(() => expect(screen.getByRole("dialog")).toBeInTheDocument());
+  });
+
+  it("wires Off-screen from the top bar and keeps fork Settings usable above it", async () => {
+    const mock = createMockHertaBridge();
+    const room = withRoom(mock.bridge);
+    const { container } = render(<App bridge={mock.bridge} />);
+    // The test's opening never loads a real asset; release its GPU-work gate.
+    act(() => releaseLaunch("settled"));
+    const button = await screen.findByRole("button", { name: "Off-screen" });
+    fireEvent.click(button);
+    await waitFor(() => expect(room.calls.enter).toEqual(["hand"]));
+    act(() => {
+      room.emit({
+        type: "open",
+        by: "hand",
+        form: "live",
+        config: {},
+        host: {},
+        picture: null,
+      });
+    });
+    const frame =
+      container.querySelector<HTMLIFrameElement>("iframe.room-frame");
+    expect(frame).not.toBeNull();
+    expect(screen.getByTestId("room-layer")).not.toHaveClass("is-revealed");
+    // The frame's picture has been laid: exercise the App/overlay seam, not
+    // the transport handshake (covered separately by RoomLayer's tests).
+    const laid = new Event("message");
+    Object.defineProperties(laid, {
+      source: { value: frame?.contentWindow },
+      origin: { value: "herta-room://room" },
+      data: {
+        value: {
+          kind: "herta-room",
+          t: "room",
+          m: { kind: "screen", what: "laid" },
+        },
+      },
+    });
+    act(() => window.dispatchEvent(laid));
+    expect(container.querySelector(".app")).toHaveClass("is-room-covered");
+    expect(screen.getByTestId("topbar").inert).toBe(true);
+    act(() => mock.emitOpenSettings());
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await waitFor(() => expect(settings.parentElement?.inert).toBeFalsy());
+    expect(settings).toHaveFocus();
+    const nav = within(settings);
+    for (const name of [
+      "Model Provider",
+      "MCP services",
+      "Project rules",
+      "Context",
+      "Voice",
+    ])
+      expect(nav.getByRole("button", { name })).toBeInTheDocument();
+    fireEvent.click(nav.getByRole("button", { name: "Off-screen" }));
+    expect(
+      await nav.findByRole("switch", { name: "Turn on Off-screen" }),
+    ).toBeChecked();
+    // A cut uncovers the app without dismissing the settings above it.
+    act(() => room.emit({ type: "cut", why: "test return" }));
+    expect(screen.queryByTestId("room-layer")).toBeNull();
+    expect(screen.getByTestId("topbar").inert).toBe(false);
+    expect(container.querySelector(".app")).not.toHaveClass("is-room-covered");
+    expect(settings).toBeInTheDocument();
   });
 
   it("shows the error panel when bootstrap reports an error", () => {

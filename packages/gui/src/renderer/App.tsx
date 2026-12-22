@@ -16,6 +16,9 @@ import { WorkspaceBodyShell } from "./components/FileViewer/WorkspaceBodyShell.j
 import { FlowPanel } from "./components/Flow/FlowPanel.js";
 import { useFlow } from "./components/Flow/useFlow.js";
 import { OpeningAscii } from "./components/Opening/OpeningAscii.js";
+import "./styles/surfaces/room.css";
+import { RoomLayer } from "./components/Room/RoomLayer.js";
+import { useRoomCovered } from "./components/Room/room-store.js";
 import { KeyPrompt } from "./components/Settings/KeyPrompt.js";
 import { SettingsModal } from "./components/Settings/SettingsModal.js";
 import { ShortcutsSheet } from "./components/Shortcuts/ShortcutsSheet.js";
@@ -146,6 +149,8 @@ function Workbench({ booting }: { readonly booting: boolean }): JSX.Element {
   // shows them doubled (user 2026-07-14). See .is-window-snap in
   // reference-ux.css.
   const windowSnap = useWindowSnap();
+  // Pause the covered app's ambience without changing its theme or visibility.
+  const roomCovered = useRoomCovered();
   const [collapsed, toggleCollapsed] = useSidebarCollapsed();
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -202,7 +207,13 @@ function Workbench({ booting }: { readonly booting: boolean }): JSX.Element {
   useEffect(
     () =>
       bridge.onOpenSettings?.(() => {
-        if (overlayOpenAbove(OVERLAY_Z.approval, ["shortcuts", "settings"]))
+        if (
+          overlayOpenAbove(OVERLAY_Z.approval, [
+            "shortcuts",
+            "settings",
+            "room",
+          ])
+        )
           return;
         setShortcutsOpen(false);
         setSettingsOpen(true);
@@ -288,7 +299,7 @@ function Workbench({ booting }: { readonly booting: boolean }): JSX.Element {
   }
   return (
     <div
-      className={`app${collapsed ? " sidebar-collapsed" : ""}${disconnected ? " is-disconnected" : ""}${launchStatic ? " is-launch-static" : ""}${booting ? " is-booting" : ""}${windowHidden ? " is-window-hidden" : ""}${windowSnap ? " is-window-snap" : ""}${isMac ? " is-mac" : ""}${fullScreen ? " is-fullscreen" : ""}`}
+      className={`app${collapsed ? " sidebar-collapsed" : ""}${disconnected ? " is-disconnected" : ""}${launchStatic ? " is-launch-static" : ""}${booting ? " is-booting" : ""}${windowHidden ? " is-window-hidden" : ""}${roomCovered ? " is-room-covered" : ""}${windowSnap ? " is-window-snap" : ""}${isMac ? " is-mac" : ""}${fullScreen ? " is-fullscreen" : ""}`}
     >
       <TopBar
         collapsed={collapsed}
@@ -333,6 +344,8 @@ function Workbench({ booting }: { readonly booting: boolean }): JSX.Element {
           )}
         </WorkspaceBodyShell>
       </FileViewerProvider>
+      {/* The room covers the app but leaves Settings and the cheat sheet above it. */}
+      <RoomLayer />
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}

@@ -24,6 +24,7 @@ import type { MessageKey } from "../../i18n/keys.js";
 import { useT } from "../../i18n/LocaleProvider.js";
 import { afterLaunch } from "../../lib/launch-gate.js";
 import { useRailParked } from "../FileViewer/file-viewer-context.js";
+import { useRoomCovered } from "../Room/room-store.js";
 import { CardMenu } from "./CardMenu.js";
 import { DeviceGlow } from "./DeviceGlow.js";
 import { detectDeviceScenePath } from "./device-scene/capability.js";
@@ -90,7 +91,8 @@ export function DeviceCard(): JSX.Element {
   // the glow loop stops for as long as the panel stays open.
   const disconnected = useDisconnected();
   const railParked = useRailParked();
-  const paused = disconnected || railParked;
+  const roomCovered = useRoomCovered();
+  const paused = disconnected || railParked || roomCovered;
   // Easter egg: a successful upward lift may play a voice clip. The active
   // session owns the 50% roll + per-session hourly throttle (fire-and-forget).
   const { onMouseDown, transform, shadowStyle, liftPx } = useDragToLift({
@@ -199,6 +201,14 @@ export function DeviceCard(): JSX.Element {
     setSceneState("pending");
     setWaits((n) => n + 1);
   }, []);
+  // Only one GPU scene draws while the room covers the app. On return,
+  // rebuild the card behind its saved frosted image, with a fresh timeout.
+  const wasCovered = useRef(roomCovered);
+  useEffect(() => {
+    const was = wasCovered.current;
+    wasCovered.current = roomCovered;
+    if (was && !roomCovered && mountScene) onScenePending();
+  }, [roomCovered, mountScene, onScenePending]);
   // The frosted-glass picture is the scene's OWN last rendering, kept per
   // theme across launches (frost-store.ts), and the bundled rendering of
   // the scene until one exists — never the flat art, which is the device
@@ -295,7 +305,7 @@ export function DeviceCard(): JSX.Element {
       data-scene={sceneState === "flat" ? undefined : sceneState}
       aria-label={t("device.ariaLabel", { state: t(STATE_KEY[state]) })}
     >
-      {mountScene && (
+      {mountScene && !roomCovered && (
         <DeviceScene
           state={state}
           theme={theme}

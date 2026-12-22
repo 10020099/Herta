@@ -338,6 +338,30 @@ if (existsSync(SHERPA_PKG)) {
     ],
   });
 }
+/** The room's fdlibm port is shipped as source outside the bundle manifest. */
+const ROOM_LIBM = resolve(
+  HERE,
+  "../room/code/her_3d/tail_live/sc_props/sc_libm.mjs",
+);
+if (existsSync(ROOM_LIBM)) {
+  const text = readFileSync(
+    resolve(HERE, "../resources/licenses/fdlibm-NOTICE.txt"),
+    "utf8",
+  )
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+$/gm, "")
+    .trim();
+  extras.push({
+    name: "fdlibm (sin, cos and tanh, ported for the room)",
+    version: "5.3",
+    license: "SunPro",
+    author: "Sun Microsystems, Inc.",
+    url: "https://www.netlib.org/fdlibm/",
+    sections: new Set(["renderer"]),
+    shipped: "room/code/ (the room's page; a port in JavaScript)",
+    files: [{ name: "NOTICE", text }],
+  });
+}
 const listed = [...entries, ...extras].sort(
   (a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version),
 );
