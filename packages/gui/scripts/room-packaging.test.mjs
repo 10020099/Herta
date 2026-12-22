@@ -101,6 +101,13 @@ async function packageFixture(t, opts = {}) {
         tiers: ["flat"],
       },
       {
+        kind: "code",
+        path: "app/nested/door.mjs",
+        bytes: code.length,
+        sha256: hash(code),
+        tiers: ["flat"],
+      },
+      {
         kind: "data",
         path: "her_3d/data.bin",
         bytes: data.length,
@@ -117,6 +124,7 @@ async function packageFixture(t, opts = {}) {
     join(app, "room", "code", "her_3d", "start.mjs"),
     opts.code ?? code,
   );
+  await put(join(app, "room", "door", "nested", "door.mjs"), code);
   if (!opts.noWorker)
     await put(
       join(app, "out", "main", "room-data-worker-fixture.cjs"),

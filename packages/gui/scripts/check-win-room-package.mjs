@@ -34,7 +34,9 @@ export async function checkWindowsRoomPackage(resources, opts = {}) {
   if (!existsSync(archive))
     throw new Error("[win-room-package] missing app.asar");
   const asar = opts.asar ?? packageAsar(guiRoot);
-  const packaged = asar.extractFile(archive, "room/manifest.json");
+  // @electron/asar 3 walks directory components with path.sep, so nested
+  // manifest paths must use the host's separators even inside an archive.
+  const packaged = asar.extractFile(archive, join("room", "manifest.json"));
   const expected = await readFile(join(guiRoot, "room", "manifest.json"));
   if (!packaged.equals(expected))
     throw new Error(
@@ -48,8 +50,8 @@ export async function checkWindowsRoomPackage(resources, opts = {}) {
     if (!safeRelative(file.path))
       throw new Error("[win-room-package] unsafe room manifest path");
     const path = file.path.startsWith("app/")
-      ? `room/door/${file.path.slice(4)}`
-      : `room/code/${file.path}`;
+      ? join("room", "door", ...file.path.slice(4).split("/"))
+      : join("room", "code", ...file.path.split("/"));
     const data = asar.extractFile(archive, path);
     if (
       data.byteLength !== file.bytes ||
